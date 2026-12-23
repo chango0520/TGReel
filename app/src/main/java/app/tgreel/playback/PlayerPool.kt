@@ -4,6 +4,9 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem as ExoMediaItem
@@ -15,15 +18,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import app.tgreel.data.td.TdRepository
 
-/**
- * 2-instance LRU ExoPlayer pool engineered for instant swipe switching & low power:
- *  - Player #1: active video (prepared + playing).
- *  - Player #2: pre-warmed adjacent next video (prepared, muted, paused) so swiping down
- *    skips codec/manifest initialization delay!
- *  - Supports [pauseKeepAlive] for tab switching (刷刷 <-> 收藏/设置) without stop/clearMediaItems
- *    so returning to 刷刷 resumes the exact frame instantly with zero re-buffer.
- *  - Releases idle players completely after [IDLE_TRIM_DELAY_MS] to reclaim native buffers.
- */
+/** Main-thread pool for one active item and one muted, prepared neighbour. */
 @OptIn(UnstableApi::class)
 class PlayerPool(
     private val context: Context,
@@ -38,10 +33,19 @@ class PlayerPool(
     private var created = 0
 
     private val idleTrimRunnable = Runnable { trimIdle() }
+    private val backgroundTrim = Runnable { releaseAll() }
+    var warmKey by mutableStateOf<String?>(null)
+        private set
+
+    fun activate(key: String?) {
+        mainHandler.removeCallbacks(backgroundTrim)
+        warmKey = null
+        busy.keys.filter { it != key }.forEach { release(it) }
+    }
 
     @Synchronized
     fun acquire(key: String): ExoPlayer {
-        mainHandler.removeCallbacks(idleTrimRunnable)
+        mainHandler.removeCallbacks(backgroundTrim)
 
         busy.remove(key)?.let { existing ->
             busy[key] = existing
@@ -67,6 +71,7 @@ class PlayerPool(
         }
 
         busy[key] = player
+        if (idle.isEmpty()) mainHandler.removeCallbacks(idleTrimRunnable)
         return player
     }
 
@@ -77,13 +82,17 @@ class PlayerPool(
     @Synchronized
     fun prewarm(key: String, fileId: Int, fileSizeBytes: Long, activeKey: String?) {
         if (key == activeKey || fileId <= 0) return
-        val uri = TdLibDataSource.buildUri(fileId, fileSizeBytes)
+        warmKey?.takeIf { it != key && it != activeKey }?.let { release(it) }
+        warmKey = key
         val existing = busy[key]
         if (existing != null && existing.currentMediaItem?.localConfiguration?.uri?.lastPathSegment == fileId.toString()) {
             return
         }
         val canUseExtraSlot = idle.isNotEmpty() || created < maxPlayers || busy.keys.any { it != activeKey }
-        if (!canUseExtraSlot) return
+        if (!canUseExtraSlot) {
+            warmKey = null
+            return
+        }
 
         if (busy.size >= maxPlayers && activeKey != null) {
             val staleKey = busy.keys.firstOrNull { it != activeKey && it != key }
@@ -97,7 +106,7 @@ class PlayerPool(
         exo.playWhenReady = false
         exo.playbackParameters = PlaybackParameters(1.0f)
         if (exo.currentMediaItem?.localConfiguration?.uri?.lastPathSegment != fileId.toString()) {
-            exo.setMediaItem(ExoMediaItem.fromUri(uri))
+            exo.setMediaItem(ExoMediaItem.fromUri(TdLibDataSource.buildUri(fileId, fileSizeBytes)))
             exo.prepare()
         }
     }
@@ -135,6 +144,8 @@ class PlayerPool(
 
     @Synchronized
     fun pauseAll() {
+        mainHandler.removeCallbacks(backgroundTrim)
+        mainHandler.postDelayed(backgroundTrim, IDLE_TRIM_DELAY_MS)
         busy.forEach { (k, p) ->
             recordPosition(k, p)
             p.playWhenReady = false
@@ -143,6 +154,8 @@ class PlayerPool(
 
     @Synchronized
     fun releaseAll() {
+        warmKey = null
+        mainHandler.removeCallbacks(backgroundTrim)
         mainHandler.removeCallbacks(idleTrimRunnable)
         busy.forEach { (k, p) ->
             recordPosition(k, p)
@@ -181,9 +194,9 @@ class PlayerPool(
     private fun createPlayer(): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 2_000,
-                /* maxBufferMs = */ 15_000,
-                /* bufferForPlaybackMs = */ 400,
+                /* minBufferMs = */ 3_000,
+                /* maxBufferMs = */ 10_000,
+                /* bufferForPlaybackMs = */ 250,
                 /* bufferForPlaybackAfterRebufferMs = */ 1_200
             )
             .setPrioritizeTimeOverSizeThresholds(true)

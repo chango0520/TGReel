@@ -1,11 +1,12 @@
 package app.tgreel.ui.feed
 
-import android.graphics.BitmapFactory
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -43,7 +44,6 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -72,14 +72,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
-/**
- * Low-power SurfaceView video player with:
- *  - 3-stage instant visual loading: minithumbnail -> cached thumbFileId -> smooth SurfaceView fade.
- *  - Instant promotion of prewarmed player #2 (compares fileId path segment, boosts TDLib priority to 32).
- *  - Buffer-cushion gate: notifies [onReadyToPreload] only after >= 4s buffered so active video
- *    keeps 100% of proxy bandwidth until playback is safe.
- *  - Seam-aligned interactive seek bar sitting directly on the caption / bottom-bar divider.
- */
+// The warm player can render into the adjacent page while muted. Promotion keeps that SurfaceView.
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoSurface(
@@ -90,11 +83,10 @@ fun VideoSurface(
     isMuted: Boolean,
     playerPool: PlayerPool,
     td: TdRepository,
-    initialPositionMs: Long,
+    initialPositionMs: Long?,
     onSavePosition: (Long) -> Unit,
     onDoubleTapLike: () -> Unit,
-    onFirstFrameRendered: () -> Unit = {},
-    onReadyToPreload: () -> Unit = {},
+    onPreloadAllowed: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -103,93 +95,84 @@ fun VideoSurface(
 
     var player by remember(poolKey) { mutableStateOf<ExoPlayer?>(null) }
     var firstFrameRendered by remember(poolKey) { mutableStateOf(false) }
-    var preloadTriggered by remember(poolKey) { mutableStateOf(false) }
     var isBuffering by remember(poolKey) { mutableStateOf(false) }
     var showSpinner by remember(poolKey) { mutableStateOf(false) }
     var errorMessage by remember(poolKey) { mutableStateOf<String?>(null) }
     var retryToken by remember(poolKey) { mutableStateOf(0) }
-    var thumbPath by remember(poolKey, item.thumbFileId) {
-        mutableStateOf(item.thumbFileId?.let { td.getCachedThumbPath(it) })
-    }
+    val thumbPath = rememberThumbPath(td, item.thumbFileId)
+    val miniCover = rememberMiniCover(item.miniThumbBytes)
     var isPaused by remember(poolKey) { mutableStateOf(false) }
     var isFastForward by remember(poolKey) { mutableStateOf(false) }
 
     val currentPlayer by rememberUpdatedState(player)
     val currentMuted by rememberUpdatedState(isMuted)
+    val currentLike by rememberUpdatedState(onDoubleTapLike)
 
-    val miniCover = remember(item.messageKey, item.miniThumbBytes) {
-        item.miniThumbBytes?.let { bytes ->
-            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-        }
+    val active = isActive && isScreenVisible
+    val warm = isScreenVisible && playerPool.warmKey == poolKey
+    val surfacePlayer = when {
+        active -> player ?: playerPool.peek(poolKey)
+        warm -> playerPool.peek(poolKey)
+        else -> null
     }
 
-    LaunchedEffect(item.thumbFileId) {
-        val tid = item.thumbFileId ?: return@LaunchedEffect
-        if (tid > 0 && thumbPath == null) {
-            thumbPath = td.awaitThumbnailFile(tid)
-        }
-    }
-
-    LaunchedEffect(isBuffering, isActive, errorMessage) {
-        if (isBuffering && isActive && errorMessage == null) {
-            delay(450)
-            showSpinner = true
-        } else {
-            showSpinner = false
-        }
-    }
-
-    // Safety fallback if vendor codec skips onRenderedFirstFrame on a resumed/prewarmed surface
-    LaunchedEffect(player, isActive, isScreenVisible, firstFrameRendered) {
-        val p = player ?: return@LaunchedEffect
-        if (isActive && isScreenVisible && !firstFrameRendered) {
-            delay(220)
-            if (p.playbackState == Player.STATE_READY) {
+    DisposableEffect(surfacePlayer, retryToken) {
+        val target = surfacePlayer
+        firstFrameRendered = false
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
                 firstFrameRendered = true
-                onFirstFrameRendered()
             }
         }
+        target?.addListener(listener)
+        onDispose { target?.removeListener(listener) }
     }
 
-    // Trigger next-video prewarm once active video is playing smoothly (>=2s buffered,
-    // loading finished, OR 1.2s elapsed after first frame) so short/1080p clips always preload ahead!
-    LaunchedEffect(player, isActive, isScreenVisible, firstFrameRendered) {
+    LaunchedEffect(isBuffering, active, errorMessage) {
+        showSpinner = false
+        if (isBuffering && active && errorMessage == null) {
+            delay(350)
+            showSpinner = true
+        }
+    }
+
+    // A paused warm player may already have rendered before a new surface was attached.
+    LaunchedEffect(player, active, isBuffering, firstFrameRendered) {
         val p = player ?: return@LaunchedEffect
-        if (!isActive || !isScreenVisible || preloadTriggered || !firstFrameRendered) return@LaunchedEffect
-        val startMs = System.currentTimeMillis()
-        while (!preloadTriggered) {
-            val aheadMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)
-            val elapsedMs = System.currentTimeMillis() - startMs
-            if (aheadMs >= 2_000L || !p.isLoading || elapsedMs >= 1_200L) {
-                preloadTriggered = true
-                onReadyToPreload()
+        if (active && !isBuffering && !firstFrameRendered) {
+            delay(220)
+            if (p.playbackState == Player.STATE_READY) firstFrameRendered = true
+        }
+    }
+
+    LaunchedEffect(player, active, firstFrameRendered, isBuffering, errorMessage, retryToken) {
+        val p = player ?: return@LaunchedEffect
+        if (!active) return@LaunchedEffect
+        if (isBuffering || errorMessage != null) {
+            // Ignore short seeks and loop transitions, suspend neighbours on a real stall.
+            if (isBuffering) delay(250)
+            onPreloadAllowed(false)
+            return@LaunchedEffect
+        }
+        if (!firstFrameRendered) return@LaunchedEffect
+        while (p.playerError == null) {
+            if (p.playbackState == Player.STATE_READY &&
+                (p.totalBufferedDuration >= 1_200L || !p.isLoading)
+            ) {
+                onPreloadAllowed(true)
                 break
             }
-            delay(250)
+            delay(150)
         }
     }
 
-    DisposableEffect(poolKey, isActive, isScreenVisible, retryToken) {
-        if (!isActive) {
-            onDispose { }
-        } else if (!isScreenVisible) {
-            playerPool.pauseKeepAlive(poolKey)
-            player = null
+    DisposableEffect(poolKey, item.fileId, active, retryToken, initialPositionMs) {
+        if (!active || initialPositionMs == null) {
             onDispose { }
         } else {
             val exo = playerPool.acquire(poolKey)
-            val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes)
             errorMessage = null
-            isBuffering = exo.playbackState == Player.STATE_BUFFERING
-
             val listener = object : Player.Listener {
-                override fun onRenderedFirstFrame() {
-                    if (!firstFrameRendered) {
-                        firstFrameRendered = true
-                        onFirstFrameRendered()
-                    }
-                }
-
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     isBuffering = playbackState == Player.STATE_BUFFERING
                 }
@@ -201,43 +184,30 @@ fun VideoSurface(
             }
             exo.addListener(listener)
             exo.volume = if (currentMuted || item.kind == MediaKind.ANIMATION) 0f else 1f
-            exo.playbackParameters = PlaybackParameters(1.0f)
+            exo.playbackParameters = PlaybackParameters.DEFAULT
 
-            val existingFileId = exo.currentMediaItem?.localConfiguration?.uri?.lastPathSegment
-            val needsPrepare = retryToken > 0 || existingFileId != item.fileId.toString()
-            firstFrameRendered = false
-            preloadTriggered = false
-
-            if (needsPrepare) {
-                isBuffering = true
-                exo.setMediaItem(ExoMediaItem.fromUri(uri))
-                val resumePos = playerPool.peekPosition(poolKey).takeIf { it > 1_000L } ?: initialPositionMs
-                if (resumePos > 1_000L) {
-                    exo.seekTo(resumePos)
-                }
+            val existingId = exo.currentMediaItem?.localConfiguration?.uri?.lastPathSegment
+            val resumePos = playerPool.peekPosition(poolKey).takeIf { it > 1_000L } ?: initialPositionMs
+            if (existingId != item.fileId.toString() || exo.playbackState == Player.STATE_IDLE) {
+                val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes)
+                exo.setMediaItem(ExoMediaItem.fromUri(uri), resumePos)
                 exo.prepare()
-            } else {
-                // Promoting a prewarmed player #2: immediately boost TDLib to active streaming priority (32, continuous)!
-                td.requestDownloadAsync(item.fileId, TdLibDataSource.PRIORITY_PLAY, 0L, 0L)
-                isBuffering = exo.playbackState == Player.STATE_BUFFERING
-                if (exo.playbackState == Player.STATE_READY) {
-                    onFirstFrameRendered()
-                }
+            } else if (resumePos > 1_000L && exo.currentPosition == 0L) {
+                exo.seekTo(resumePos)
             }
-            exo.playWhenReady = true
-            isPaused = false
+            isBuffering = exo.playbackState == Player.STATE_BUFFERING
+            exo.playWhenReady = !isPaused
             player = exo
 
             onDispose {
                 exo.removeListener(listener)
-                exo.playbackParameters = PlaybackParameters(1.0f)
-                if (!isScreenVisible) {
-                    playerPool.pauseKeepAlive(poolKey)
-                } else {
-                    val lastPos = playerPool.peekPosition(poolKey)
+                if (playerPool.peek(poolKey) === exo) {
+                    exo.playbackParameters = PlaybackParameters.DEFAULT
+                    val lastPos = exo.currentPosition
                     if (lastPos > 0L) onSavePosition(lastPos)
                     playerPool.pauseKeepAlive(poolKey)
                 }
+                isFastForward = false
                 player = null
             }
         }
@@ -251,7 +221,7 @@ fun VideoSurface(
         modifier = modifier
             .fillMaxSize()
             .background(ReelColors.Black)
-            .pointerInput(poolKey) {
+            .pointerInput(poolKey, active) {
                 detectTapGestures(
                     onTap = {
                         val p = currentPlayer ?: return@detectTapGestures
@@ -265,7 +235,7 @@ fun VideoSurface(
                     },
                     onDoubleTap = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDoubleTapLike()
+                        currentLike()
                     },
                     onPress = { offset ->
                         val edgeWidth = size.width * 0.25f
@@ -280,18 +250,21 @@ fun VideoSurface(
                             }
                         } else null
 
-                        tryAwaitRelease()
-                        speedJob?.cancel()
-                        if (activated2x) {
-                            currentPlayer?.playbackParameters = PlaybackParameters(1.0f)
-                            isFastForward = false
+                        try {
+                            tryAwaitRelease()
+                        } finally {
+                            speedJob?.cancel()
+                            if (activated2x) {
+                                currentPlayer?.playbackParameters = PlaybackParameters.DEFAULT
+                                isFastForward = false
+                            }
                         }
                     }
                 )
             }
     ) {
-        if (isActive && isScreenVisible && player != null) {
-            val exo = player!!
+        if (surfacePlayer != null) {
+            val exo = surfacePlayer
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -305,17 +278,16 @@ fun VideoSurface(
                 update = { view ->
                     if (view.player !== exo) view.player = exo
                 },
-                onRelease = { view ->
-                    view.player = null
-                },
+                onReset = { view -> view.player = null },
+                onRelease = { view -> view.player = null },
                 modifier = Modifier.fillMaxSize()
             )
         }
 
         AnimatedVisibility(
-            visible = !firstFrameRendered || !isScreenVisible || !isActive,
+            visible = !firstFrameRendered || surfacePlayer == null,
             enter = fadeIn(tween(0)),
-            exit = fadeOut(tween(140))
+            exit = fadeOut(tween(115))
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 if (miniCover != null) {
@@ -328,7 +300,7 @@ fun VideoSurface(
                 }
                 if (!thumbPath.isNullOrBlank()) {
                     AsyncImage(
-                        model = File(thumbPath!!),
+                        model = File(thumbPath),
                         contentDescription = null,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
@@ -365,8 +337,8 @@ fun VideoSurface(
 
         AnimatedVisibility(
             visible = isPaused && isActive && isScreenVisible && errorMessage == null,
-            enter = fadeIn(tween(120)),
-            exit = fadeOut(tween(120)),
+            enter = fadeIn(tween(110)) + scaleIn(tween(140), initialScale = 0.82f),
+            exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 1.08f),
             modifier = Modifier.align(Alignment.Center)
         ) {
             Icon(

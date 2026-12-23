@@ -103,13 +103,14 @@ object LocalTasteRanker {
         val buckets = posts
             .groupBy { it.chatId }
             .mapValues { (_, list) ->
-                list.sortedByDescending { post ->
-                    scorePost(post, weights) + random.nextFloat() * 1.25f
-                }.toMutableList()
+                // Sample once per post so the comparator is transitive, even on ties.
+                list.map { post -> post to (scorePost(post, weights) + random.nextFloat() * 1.25f) }
+                    .sortedByDescending { it.second }
+                    .iterator()
             }
 
         // Shuffle chat order slightly so reopening starts from a fresh chat
-        val chatOrder = buckets.keys.shuffled(random).toMutableList()
+        val chatOrder = buckets.keys.shuffled(random)
         val result = ArrayList<FeedPost>(posts.size)
 
         var added = true
@@ -117,8 +118,8 @@ object LocalTasteRanker {
             added = false
             for (chatId in chatOrder) {
                 val bucket = buckets[chatId] ?: continue
-                if (bucket.isNotEmpty()) {
-                    result.add(bucket.removeAt(0))
+                if (bucket.hasNext()) {
+                    result.add(bucket.next().first)
                     added = true
                 }
             }

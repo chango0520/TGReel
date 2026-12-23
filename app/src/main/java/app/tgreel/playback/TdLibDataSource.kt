@@ -7,292 +7,180 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import app.tgreel.data.td.FileUpdates
 import app.tgreel.data.td.TdRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.RandomAccessFile
-import kotlin.math.min
 
-/**
- * High-throughput Media3 DataSource reading directly from TDLib's local cache file:
- *  - Active playback uses continuous streaming (`limit = 0L`) so high-RTT proxies never stall
- *    waiting for serial 512 KB chunk round-trips!
- *  - MP4 tail `moov` probes fetch only the remaining tail bytes in a single quick call.
- *  - Prewarmed player #2 runs at lower priority (`PRIORITY_PREWARM = 16`) and capped prefix,
- *    never fighting the active video (`PRIORITY_PLAY = 32`).
- *  - Caches verified contiguous download window in memory + exits immediately on `close()`.
- */
+/** One replaying file subscription per Media3 open. All blocking work runs on the loader thread. */
 @OptIn(UnstableApi::class)
-class TdLibDataSource(
-    private val td: TdRepository
-) : BaseDataSource(/* isNetwork = */ true) {
-
+class TdLibDataSource(private val td: TdRepository) : BaseDataSource(true) {
     class Factory(private val td: TdRepository) : DataSource.Factory {
         override fun createDataSource(): DataSource = TdLibDataSource(td)
     }
 
     private var uri: Uri? = null
-    private var fileId: Int = -1
-    private var fileSize: Long = C.LENGTH_UNSET.toLong()
-    private var readPosition: Long = 0L
-    private var bytesRemaining: Long = 0L
-    private var raf: RandomAccessFile? = null
-    private var currentPath: String? = null
-    private var opened: Boolean = false
-
-    @Volatile
-    private var closed: Boolean = false
-
-    private var cachedWinStart: Long = 0L
-    private var cachedWinEnd: Long = 0L
-    private var cachedCompleted: Boolean = false
+    private var fileId = -1
+    private var fileSize = 0L
+    private var position = 0L
+    private var remaining = 0L
+    private var readableUntil = 0L
+    private var handle: RandomAccessFile? = null
+    private var path: String? = null
+    private var opened = false
+    private var watch: FileUpdates.Watch? = null
+    private var reader = Job()
 
     override fun open(dataSpec: DataSpec): Long {
-        closed = false
+        reader = Job()
         uri = dataSpec.uri
         fileId = dataSpec.uri.lastPathSegment?.toIntOrNull()
-            ?: throw IOException("Invalid TDLib URI: ${dataSpec.uri}")
-        val hintedSize = dataSpec.uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
-        readPosition = dataSpec.position
-        resetWindowCache()
-
+            ?: throw IOException("Invalid TDLib URI")
+        position = dataSpec.position
+        readableUntil = position
         transferInitializing(dataSpec)
 
-        var file = runBlocking { td.getFile(fileId) }
-            ?: throw IOException("TDLib file $fileId not found")
+        watch = td.files.watch(fileId)
+        val file = blocking { td.getFile(fileId) } ?: throw IOException("Unknown TDLib file $fileId")
+        fileSize = file.size.takeIf { it > 0 } ?: file.expectedSize.takeIf { it > 0 }
+            ?: dataSpec.uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
+        if (fileSize <= 0 || position > fileSize) throw IOException("Invalid size or offset for file $fileId")
+        remaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) fileSize - position
+            else minOf(dataSpec.length, fileSize - position)
 
-        val knownSize = maxOf(file.expectedSize, file.size, hintedSize)
-        if (knownSize <= 0L) {
-            throw IOException("Unknown size for TDLib file $fileId")
+        if (remaining > 0) {
+            // A cached prefix is valid before the first file descriptor is opened.
+            val local = file.local
+            if (!useWindow(file) && !local.isDownloadingCompleted && local.path.isNotBlank() &&
+                mayHaveCachedRange(position, local.downloadOffset, local.downloadedPrefixSize, local.downloadedSize)
+            ) {
+                // A seek back from the MP4 index can land in an already cached prefix.
+                // downloadedSize alone is never evidence that this particular byte is safe to read.
+                val cached = blocking { td.downloadedPrefix(fileId, position) }
+                useRange(local.path, cached.coerceAtMost(fileSize - position))
+            }
+            if (!local.isDownloadingCompleted && readableUntil - position < remaining) {
+                // A non-contiguous extractor seek must reposition even an unlimited request.
+                td.streams.request(fileId, position, fileSize, retry = position > 0 && readableUntil == position)
+            }
         }
-        fileSize = knownSize
-
-        if (readPosition > fileSize) {
-            throw IOException("Seek position $readPosition exceeds file size $fileSize")
-        }
-
-        val priority = currentPriority()
-        updateWindowCache(file)
-        if (cachedAvailableFrom(readPosition) <= 0L) {
-            val reqLimit = computeRequestLimit(readPosition, priority)
-            td.requestDownloadAsync(fileId, priority, readPosition, reqLimit)
-            file = runBlocking {
-                val updates = td.fileUpdates(fileId)
-                if (updates != null) {
-                    withTimeoutOrNull(OPEN_WAIT_MS) {
-                        updates.first { f -> closed || availableFrom(f, readPosition) > 0L }
-                    } ?: td.getFile(fileId)
-                } else {
-                    td.downloadFileChunkSync(fileId, priority, readPosition, min(INITIAL_SYNC_CHUNK, reqLimitIfPositive(reqLimit)))
-                }
-            } ?: file
-            updateWindowCache(file)
-        } else if (priority >= PRIORITY_PLAY && !cachedCompleted && !isTailProbe(readPosition)) {
-            td.requestDownloadAsync(fileId, priority, readPosition, 0L)
-        }
-
-        if (file.local?.path?.isNotBlank() == true) {
-            ensureHandle(file.local.path)
-        }
-
-        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            min(dataSpec.length, fileSize - readPosition)
-        } else {
-            fileSize - readPosition
-        }
-
         opened = true
         transferStarted(dataSpec)
-        return bytesRemaining
+        return remaining
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
-        if (closed || Thread.currentThread().isInterrupted) {
-            throw IOException("Read interrupted")
+        if (remaining == 0L) return C.RESULT_END_OF_INPUT
+        if (!reader.isActive || Thread.currentThread().isInterrupted) throw InterruptedIOException()
+
+        if (position >= readableUntil) {
+            val updates = watch?.updates ?: throw InterruptedIOException()
+            // ExoPlayer often drains several buffers between UpdateFile events.
+            // Consume any progress that arrived while decoding before suspending.
+            if (!useWindow(updates.value)) blocking { awaitWindow() }
         }
-
-        val toRead = min(length.toLong(), bytesRemaining)
-        var availableBytes = cachedAvailableFrom(readPosition)
-
-        if (availableBytes <= 0L) {
-            availableBytes = awaitMoreBytes(readPosition)
-        }
-
-        val readLen = min(toRead, availableBytes).toInt()
-        val handle = raf ?: throw IOException("File handle unavailable for TDLib file $fileId")
-        val actual = synchronized(handle) {
-            handle.seek(readPosition)
-            handle.read(buffer, offset, readLen)
-        }
-
-        if (actual == -1) {
-            return C.RESULT_END_OF_INPUT
-        }
-
-        readPosition += actual
-        bytesRemaining -= actual
+        val count = minOf(length.toLong(), remaining, readableUntil - position).toInt()
+        val actual = handle?.read(buffer, offset, count) ?: throw IOException("Missing file handle")
+        if (actual < 0) throw IOException("TDLib file truncated at $position")
+        position += actual
+        remaining -= actual
         bytesTransferred(actual)
         return actual
     }
 
-    private fun awaitMoreBytes(targetPos: Long): Long {
-        var attempts = 0
-        var lastRequestedPriority = -1
+    private suspend fun awaitWindow() {
+        val updates = watch?.updates ?: throw InterruptedIOException()
+        var retries = 0
         while (true) {
-            if (closed || Thread.currentThread().isInterrupted) {
-                throw IOException("Read interrupted")
+            // A warm extractor at its byte cap sleeps until promotion. It must not
+            // request another prefix, spin, or turn a long viewing session into an error.
+            val plan = td.streams.plan.first { it.request(fileId, position, fileSize) != null }
+            td.streams.request(fileId, position, fileSize, retry = retries > 0)
+            val changed = withTimeoutOrNull(UPDATE_TIMEOUT_MS) {
+                combine(updates, td.streams.plan) { file, latest ->
+                    latest != plan || useWindow(file)
+                }.first { it }
             }
-
-            // Dynamically re-check priority: if this prewarmed video was promoted to active,
-            // immediately boost TDLib to PRIORITY_PLAY + continuous stream (limit = 0)!
-            val priority = currentPriority()
-            if (priority != lastRequestedPriority || attempts % 3 == 0) {
-                td.requestDownloadAsync(fileId, priority, targetPos, computeRequestLimit(targetPos, priority))
-                lastRequestedPriority = priority
-            }
-
-            val updatedFile = runBlocking {
-                val updates = td.fileUpdates(fileId)
-                if (updates != null) {
-                    withTimeoutOrNull(WAIT_UPDATE_TIMEOUT_MS) {
-                        updates.first { f ->
-                            closed || availableFrom(f, targetPos) > 0L
-                        }
-                    } ?: td.getFile(fileId)
-                } else {
-                    val lim = reqLimitIfPositive(computeRequestLimit(targetPos, priority))
-                    td.downloadFileChunkSync(fileId, priority, targetPos, min(INITIAL_SYNC_CHUNK, lim))
-                }
-            }
-
-            if (closed) throw IOException("DataSource closed")
-
-            if (updatedFile != null) {
-                updateWindowCache(updatedFile)
-                val avail = cachedAvailableFrom(targetPos)
-                if (avail > 0L && updatedFile.local?.path?.isNotBlank() == true) {
-                    ensureHandle(updatedFile.local.path)
-                    return avail
-                }
-            }
-
-            if (++attempts >= MAX_WAIT_RETRIES) {
-                throw IOException("Timed out waiting for TDLib chunk at offset $targetPos (file $fileId)")
+            if (readableUntil > position) return
+            if (changed == true) continue
+            // GetFile is local. Reconcile coalesced or missing TDLib notifications.
+            if (useWindow(td.getFile(fileId))) return
+            if (++retries >= MAX_WAIT_RETRIES) {
+                throw IOException("Timed out waiting for file $fileId at $position")
             }
         }
     }
 
-    private fun currentPriority(): Int =
-        if (td.isActiveStreamFile(fileId)) PRIORITY_PLAY else PRIORITY_PREWARM
-
-    private fun isTailProbe(pos: Long): Boolean = (fileSize - pos) <= TAIL_PROBE_BYTES && pos > 0L
-
-    private fun computeRequestLimit(pos: Long, priority: Int): Long {
-        val remaining = (fileSize - pos).coerceAtLeast(1L)
-        return when {
-            isTailProbe(pos) -> remaining
-            priority < PRIORITY_PLAY -> min(PREWARM_LIMIT_BYTES, remaining)
-            else -> 0L
-        }
+    private fun useWindow(file: TdApi.File?): Boolean {
+        val local = file?.local ?: return false
+        if (local.path.isBlank()) return false
+        val available = contiguousBytes(
+            position, fileSize, local.downloadOffset, local.downloadedPrefixSize, local.isDownloadingCompleted
+        )
+        return useRange(local.path, available)
     }
 
-    private fun reqLimitIfPositive(lim: Long): Long = if (lim > 0L) lim else INITIAL_SYNC_CHUNK
+    private fun useRange(filePath: String, available: Long): Boolean {
+        if (available <= 0) return false
+        if (path != filePath) {
+            val next = try {
+                RandomAccessFile(filePath, "r")
+            } catch (_: FileNotFoundException) {
+                // TDLib can rename a completed temporary file between the event and open().
+                return false
+            }
+            handle?.close()
+            handle = next
+            next.seek(position)
+            path = filePath
+        }
+        readableUntil = position + available
+        return true
+    }
+
+    private fun <T> blocking(block: suspend () -> T): T = try {
+        runBlocking(reader) { block() }
+    } catch (e: InterruptedException) {
+        throw InterruptedIOException("TDLib load interrupted").apply { initCause(e) }
+    } catch (e: CancellationException) {
+        throw InterruptedIOException("TDLib load cancelled").apply { initCause(e) }
+    }
 
     override fun getUri(): Uri? = uri
 
     override fun close() {
-        closed = true
+        reader.cancel()
+        watch?.close()
+        watch = null
         uri = null
-        resetWindowCache()
-        closeHandle()
+        runCatching { handle?.close() }
+        handle = null
+        path = null
         if (opened) {
             opened = false
             transferEnded()
         }
     }
 
-    private fun resetWindowCache() {
-        cachedWinStart = 0L
-        cachedWinEnd = 0L
-        cachedCompleted = false
-    }
-
-    private fun updateWindowCache(file: TdApi.File) {
-        val local = file.local ?: return
-        if (local.path.isBlank()) return
-        if (local.isDownloadingCompleted) {
-            cachedCompleted = true
-            cachedWinStart = 0L
-            cachedWinEnd = fileSize
-        } else {
-            cachedCompleted = false
-            cachedWinStart = local.downloadOffset
-            cachedWinEnd = local.downloadOffset + local.downloadedPrefixSize
-        }
-    }
-
-    private fun cachedAvailableFrom(start: Long): Long {
-        if (raf == null && !cachedCompleted) return 0L
-        if (cachedCompleted) return (fileSize - start).coerceAtLeast(0L)
-        if (start in cachedWinStart until cachedWinEnd) {
-            return (cachedWinEnd - start).coerceAtLeast(0L)
-        }
-        return 0L
-    }
-
-    private fun availableFrom(file: TdApi.File, start: Long): Long {
-        val local = file.local ?: return 0L
-        if (local.path.isBlank()) return 0L
-        if (local.isDownloadingCompleted) return (fileSize - start).coerceAtLeast(0L)
-        val winStart = local.downloadOffset
-        val winEnd = winStart + local.downloadedPrefixSize
-        if (start in winStart until winEnd) return (winEnd - start).coerceAtLeast(0L)
-        if (winStart == 0L && start < local.downloadedPrefixSize) {
-            return (local.downloadedPrefixSize - start).coerceAtLeast(0L)
-        }
-        return 0L
-    }
-
-    private fun ensureHandle(path: String) {
-        if (path.isBlank()) {
-            throw IOException("TDLib file $fileId has empty local path")
-        }
-        if (raf == null || currentPath != path) {
-            closeHandle()
-            raf = RandomAccessFile(path, "r")
-            currentPath = path
-        }
-    }
-
-    private fun closeHandle() {
-        runCatching { raf?.close() }
-        raf = null
-        currentPath = null
-    }
-
     companion object {
-        const val SCHEME = "tdlib"
-        const val PRIORITY_PLAY = 32
-        const val PRIORITY_PREWARM = 20
-        private const val TAIL_PROBE_BYTES = 1024L * 1024L
-        private const val PREWARM_LIMIT_BYTES = 4L * 1024L * 1024L
-        private const val INITIAL_SYNC_CHUNK = 512L * 1024L
-        private const val OPEN_WAIT_MS = 2_500L
-        private const val WAIT_UPDATE_TIMEOUT_MS = 1_500L
+        private const val UPDATE_TIMEOUT_MS = 1_200L
         private const val MAX_WAIT_RETRIES = 16
 
-        fun buildUri(fileId: Int, expectedSizeBytes: Long): Uri {
-            return Uri.Builder()
-                .scheme(SCHEME)
-                .authority("file")
-                .appendPath(fileId.toString())
-                .appendQueryParameter("size", expectedSizeBytes.coerceAtLeast(0L).toString())
-                .build()
-        }
+        fun buildUri(fileId: Int, expectedSizeBytes: Long): Uri = Uri.Builder()
+            .scheme("tdlib")
+            .authority("file")
+            .appendPath(fileId.toString())
+            .appendQueryParameter("size", expectedSizeBytes.coerceAtLeast(0L).toString())
+            .build()
     }
 }

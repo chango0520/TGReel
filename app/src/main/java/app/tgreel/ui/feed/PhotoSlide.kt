@@ -1,6 +1,5 @@
 package app.tgreel.ui.feed
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -16,11 +15,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -33,6 +32,8 @@ import app.tgreel.data.model.MediaItem
 import app.tgreel.data.td.TdRepository
 import app.tgreel.ui.theme.ReelColors
 import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
@@ -56,21 +57,16 @@ fun PhotoSlide(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
+    val currentLike by rememberUpdatedState(onDoubleTapLike)
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
-    var thumbPath by remember(item.fileId, item.thumbFileId) {
-        mutableStateOf(item.thumbFileId?.let { td.getCachedThumbPath(it) })
-    }
-    var fullPath by remember(item.fileId) {
-        mutableStateOf(item.localPath?.takeIf { item.isDownloaded && File(it).exists() })
-    }
+    var fullPath by remember(item.fileId) { mutableStateOf<String?>(null) }
+    var fullShown by remember(item.fileId) { mutableStateOf(false) }
+    var thumbShown by remember(item.fileId) { mutableStateOf(false) }
+    val thumbPath = rememberThumbPath(td, item.thumbFileId.takeUnless { fullShown })
     var scale by remember(item.fileId) { mutableFloatStateOf(1f) }
     var offset by remember(item.fileId) { mutableStateOf(Offset.Zero) }
 
-    val miniCover = remember(item.messageKey, item.miniThumbBytes) {
-        item.miniThumbBytes?.let { bytes ->
-            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-        }
-    }
+    val miniCover = rememberMiniCover(item.miniThumbBytes.takeUnless { fullShown || thumbShown })
 
     // Reset zoom automatically when scrolling away so returning never locks the viewer
     LaunchedEffect(isActive) {
@@ -80,20 +76,14 @@ fun PhotoSlide(
         }
     }
 
-    // Warm crisp medium thumbnail immediately (even for adjacent page)
-    LaunchedEffect(item.thumbFileId, fullPath) {
-        val tid = item.thumbFileId ?: return@LaunchedEffect
-        if (fullPath == null && thumbPath == null && tid > 0) {
-            thumbPath = td.awaitThumbnailFile(tid)
-        }
-    }
-
-    // Only download full original photo when actually active on screen
     LaunchedEffect(item.fileId, isActive) {
-        if (isActive && fullPath == null) {
-            val file = td.awaitFileDownloaded(item.fileId)
-            val path = file?.local?.path?.takeIf { it.isNotBlank() && File(it).exists() }
-            if (path != null) fullPath = path
+        if (fullPath == null) {
+            fullPath = withContext(Dispatchers.IO) {
+                item.localPath?.takeIf { item.isDownloaded && File(it).isFile }
+            }
+            if (isActive && fullPath == null) {
+                fullPath = td.awaitFileDownloaded(item.fileId)?.local?.path
+            }
         }
     }
 
@@ -110,7 +100,7 @@ fun PhotoSlide(
                             offset = Offset.Zero
                         } else {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onDoubleTapLike()
+                            currentLike()
                         }
                     }
                 )
@@ -172,31 +162,34 @@ fun PhotoSlide(
                 translationY = offset.y
             }
 
-        when {
-            fullPath != null -> {
-                AsyncImage(
-                    model = File(fullPath!!),
-                    contentDescription = item.caption.ifBlank { null },
-                    contentScale = ContentScale.Fit,
-                    modifier = imageModifier
-                )
-            }
-            thumbPath != null -> {
-                AsyncImage(
-                    model = File(thumbPath!!),
-                    contentDescription = item.caption.ifBlank { null },
-                    contentScale = ContentScale.Fit,
-                    modifier = imageModifier
-                )
-            }
-            miniCover != null -> {
-                Image(
-                    bitmap = miniCover,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = imageModifier
-                )
-            }
+        // A path means the bytes are available. Keep the previous layer until Coil finishes decoding.
+        if (!fullShown && !thumbShown && miniCover != null) {
+            Image(
+                bitmap = miniCover,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = imageModifier
+            )
+        }
+        if (!fullShown && thumbPath != null && thumbPath != fullPath) {
+            AsyncImage(
+                model = File(thumbPath),
+                contentDescription = null,
+                onSuccess = { thumbShown = true },
+                onError = { thumbShown = false },
+                contentScale = ContentScale.Fit,
+                modifier = imageModifier
+            )
+        }
+        fullPath?.let { path ->
+            AsyncImage(
+                model = File(path),
+                contentDescription = item.caption.ifBlank { null },
+                onSuccess = { fullShown = true },
+                onError = { fullShown = false },
+                contentScale = ContentScale.Fit,
+                modifier = imageModifier
+            )
         }
     }
 }

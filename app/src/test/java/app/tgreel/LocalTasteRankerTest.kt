@@ -98,6 +98,21 @@ class LocalTasteRankerTest {
     }
 
     @Test
+    fun samplesJitterOnlyOnceForEachPostInAChat() {
+        var draws = 0
+        val random = object : Random() {
+            override fun nextBits(bitCount: Int): Int {
+                draws++
+                return 0
+            }
+        }
+        val posts = (1L..100L).map { post(1, it) }
+        val ranked = LocalTasteRanker.rankAndInterleave(posts, emptyMap(), random)
+        assertEquals(posts.size, draws)
+        assertEquals(posts, ranked)
+    }
+
+    @Test
     fun scoresPreferredTagsHigherWithinChat() {
         val liked = post(1, 1, caption = "#favorite")
         val disliked = post(1, 2, caption = "#boring")

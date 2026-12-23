@@ -1,6 +1,7 @@
 package app.tgreel.ui.saved
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +21,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -50,7 +50,9 @@ import androidx.compose.ui.unit.sp
 import app.tgreel.data.db.SavedItemEntity
 import app.tgreel.data.model.FeedPost
 import app.tgreel.ui.feed.FeedViewModel
-import app.tgreel.ui.feed.PostPage
+import app.tgreel.ui.feed.ReelPager
+import app.tgreel.ui.feed.rememberMiniCover
+import app.tgreel.ui.feed.rememberThumbPath
 import app.tgreel.ui.theme.ReelColors
 import coil.compose.AsyncImage
 import java.io.File
@@ -62,7 +64,7 @@ private enum class SavedTab(val label: String) {
 
 @kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun SavedScreen(vm: FeedViewModel) {
+fun SavedScreen(vm: FeedViewModel, isVisible: Boolean) {
     val savedPosts by vm.savedPosts.collectAsState()
     val savedLoading by vm.savedLoading.collectAsState()
     val savedItems by vm.savedItems.collectAsState()
@@ -86,35 +88,20 @@ fun SavedScreen(vm: FeedViewModel) {
             pageCount = { savedPosts.size }
         )
 
+        LaunchedEffect(isVisible, pagerState.settledPage, savedPosts.size) {
+            if (isVisible && pagerState.settledPage >= savedPosts.lastIndex - 6) vm.loadMoreSavedMessages()
+        }
+
         Box(modifier = Modifier.fillMaxSize().background(ReelColors.Black)) {
-            VerticalPager(
-                state = pagerState,
-                beyondViewportPageCount = 1,
-                key = { idx -> savedPosts.getOrNull(idx)?.postKey ?: idx },
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                val post = savedPosts[page]
-                PostPage(
-                    post = post,
-                    isActive = pagerState.settledPage == page,
-                    isScreenVisible = true,
-                    isLandscape = false,
-                    isMuted = isMuted,
-                    playerPool = vm.playerPool,
-                    td = vm.td,
-                    loadInitialPosition = { vm.loadInitialPosition(it) },
-                    onSavePosition = { item, pos -> vm.savePosition(item, pos) },
-                    onToggleLike = { vm.toggleLike(post) },
-                    onForceLike = { vm.forceLike(post) },
-                    onToggleSave = { vm.toggleSave(post) },
-                    onDislike = { vm.dislike(post) },
-                    onToggleMute = { vm.toggleMute() },
-                    onToggleLandscape = {},
-                    onOpenOriginal = {
-                        vm.openOriginalMessage(post.chatId, post.primaryMessageId, post.albumId != 0L)
-                    }
-                )
-            }
+            ReelPager(
+                vm = vm,
+                posts = savedPosts,
+                pager = pagerState,
+                isVisible = isVisible,
+                isLandscape = false,
+                isMuted = isMuted,
+                onToggleLandscape = {}
+            )
             IconButton(
                 onClick = {
                     vm.playerPool.pauseAll()
@@ -259,16 +246,11 @@ private fun SavedMediaCell(
     onClick: () -> Unit
 ) {
     val lead = post.leadItem
-    var thumbPath by remember(lead.thumbFileId) {
-        mutableStateOf(lead.localPath?.takeIf { lead.isDownloaded })
-    }
-
-    LaunchedEffect(lead.thumbFileId) {
-        val tid = lead.thumbFileId ?: return@LaunchedEffect
-        if (thumbPath == null && tid > 0) {
-            thumbPath = vm.td.awaitThumbnailFile(tid)
-        }
-    }
+    // Coil's image decoder cannot use a downloaded MP4 as a grid thumbnail.
+    val thumbPath = rememberThumbPath(vm.td, lead.thumbFileId)
+        ?: lead.localPath?.takeIf { lead.isDownloaded && !lead.isVideoLike }
+    var loaded by remember(lead.fileId, thumbPath) { mutableStateOf(false) }
+    val preview = rememberMiniCover(lead.miniThumbBytes.takeUnless { loaded })
 
     Box(
         modifier = Modifier
@@ -277,9 +259,19 @@ private fun SavedMediaCell(
             .background(ReelColors.Surface)
             .clickable(onClick = onClick)
     ) {
+        if (preview != null && !loaded) {
+            Image(
+                bitmap = preview,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         if (!thumbPath.isNullOrBlank()) {
             AsyncImage(
-                model = File(thumbPath!!),
+                model = File(thumbPath),
+                onSuccess = { loaded = true },
+                onError = { loaded = false },
                 contentDescription = post.caption,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

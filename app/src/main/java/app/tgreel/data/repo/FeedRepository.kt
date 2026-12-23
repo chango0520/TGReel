@@ -14,6 +14,8 @@ import app.tgreel.data.model.FeedPost
 import app.tgreel.data.model.MediaItem
 import app.tgreel.data.td.TdMessageMapper
 import app.tgreel.data.td.TdRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -53,7 +55,7 @@ class FeedRepository(
         settings: AppSettings,
         existingPostKeys: Set<String> = emptySet(),
         resetCursors: Boolean = false
-    ): FeedBatchResult {
+    ): FeedBatchResult = withContext(Dispatchers.Default) {
         if (resetCursors) {
             exhaustedChatsByFolder[folderId]?.clear()
         }
@@ -63,13 +65,12 @@ class FeedRepository(
         } else {
             rawChatIds
         }
-        if (filteredChats.isEmpty()) return FeedBatchResult(emptyList(), hasMore = false)
+        if (filteredChats.isEmpty()) return@withContext FeedBatchResult(emptyList(), hasMore = false)
 
         val exhausted = exhaustedChatsByFolder.getOrPut(folderId) {
             java.util.Collections.newSetFromMap(ConcurrentHashMap())
         }
         val disliked = dao.getAllDislikedKeys().toSet()
-        val seen = dao.getAllSeenKeys().toSet()
         val liked = dao.observeLikedKeys().first().toSet()
         val saved = dao.observeSavedPostKeys().first().toSet()
         val weights = dao.getAllTasteWeights().associate { it.featureKey to it.score }
@@ -130,6 +131,8 @@ class FeedRepository(
             if (grouped.isEmpty()) return@repeat
 
             // Prefer unseen posts, but seamlessly fall back to older non-duplicate posts so paging never stalls!
+            // At most 12 chats x 35 messages per slice, below SQLite's bind parameter limit.
+            val seen = dao.getSeenKeys(grouped.flatMap { it.allContentKeys }).toSet()
             val unseen = grouped.filter { post -> post.items.none { it.contentKey in seen } }
             val roundPool = if (unseen.size >= 3) unseen else grouped
             val ranked = LocalTasteRanker.rankAndInterleave(roundPool, weights)
@@ -139,27 +142,28 @@ class FeedRepository(
         }
 
         val hasMore = filteredChats.any { it !in exhausted }
-        return FeedBatchResult(freshPosts, hasMore)
+        FeedBatchResult(freshPosts, hasMore)
     }
 
     /** Load ALL existing videos & photos straight from Telegram Saved Messages. */
-    suspend fun loadSavedMessagesPosts(fromMessageId: Long = 0L): Pair<List<FeedPost>, Long> {
-        val (items, nextCursor) = td.fetchSavedMessagesMedia(fromMessageId, limit = 60)
-        if (items.isEmpty()) return emptyList<FeedPost>() to nextCursor
-        val liked = dao.observeLikedKeys().first().toSet()
-        val saved = dao.observeSavedPostKeys().first().toSet()
-        val titles = td.getChatTitleMap().toMutableMap().apply {
-            if (td.myUserId != 0L) put(td.myUserId, "我的收藏夹")
+    suspend fun loadSavedMessagesPosts(fromMessageId: Long = 0L): Pair<List<FeedPost>, Long> =
+        withContext(Dispatchers.Default) {
+            val (items, nextCursor) = td.fetchSavedMessagesMedia(fromMessageId, limit = 60)
+            if (items.isEmpty()) return@withContext emptyList<FeedPost>() to nextCursor
+            val liked = dao.observeLikedKeys().first().toSet()
+            val saved = dao.observeSavedPostKeys().first().toSet()
+            val titles = td.getChatTitleMap().toMutableMap().apply {
+                if (td.myUserId != 0L) put(td.myUserId, "我的收藏夹")
+            }
+            val posts = TdMessageMapper.groupIntoPosts(
+                items = items,
+                chatTitles = titles,
+                dislikedKeys = emptySet(),
+                likedKeys = liked,
+                savedPostKeys = saved
+            )
+            posts to nextCursor
         }
-        val posts = TdMessageMapper.groupIntoPosts(
-            items = items,
-            chatTitles = titles,
-            dislikedKeys = emptySet(),
-            likedKeys = liked,
-            savedPostKeys = saved
-        )
-        return posts to nextCursor
-    }
 
     suspend fun markSeen(post: FeedPost) {
         val now = System.currentTimeMillis()

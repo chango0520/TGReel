@@ -16,6 +16,10 @@ import app.tgreel.data.model.MediaFilter
 import app.tgreel.data.model.MediaItem
 import app.tgreel.data.model.ProxyConfig
 import app.tgreel.data.repo.SaveResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,6 +27,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -73,10 +79,6 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     private val _scrollToTopToken = MutableStateFlow(0)
     val scrollToTopToken: StateFlow<Int> = _scrollToTopToken.asStateFlow()
 
-    /** Tracks the active feed postKey that has already decoded its first frame so prewarm waits. */
-    private val _firstFramePostKey = MutableStateFlow<String?>(null)
-    val firstFramePostKey: StateFlow<String?> = _firstFramePostKey.asStateFlow()
-
     private val _availableChats = MutableStateFlow<List<ChatSourceItem>>(emptyList())
     val availableChats: StateFlow<List<ChatSourceItem>> = _availableChats.asStateFlow()
 
@@ -102,18 +104,20 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val likedSet = liked.toSet()
         val savedSet = saved.toSet()
         list.map { post ->
-            post.copy(
-                isLiked = post.items.any { it.contentKey in likedSet },
-                isSaved = post.postKey in savedSet
-            )
+            val isLiked = post.items.any { it.contentKey in likedSet }
+            val isSaved = post.postKey in savedSet
+            if (post.isLiked == isLiked && post.isSaved == isSaved) post
+            else post.copy(isLiked = isLiked, isSaved = isSaved)
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** Persisted index for tab switching / state preservation (zero jumps back to 0). */
     var currentFeedIndex: Int = 0
         private set
 
     private var startedTd = false
+    private var feedJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -182,96 +186,35 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         refresh()
     }
 
-    private fun loadInitialFeed() {
-        if (_loading.value) return
-        viewModelScope.launch {
+    private fun loadInitialFeed() = reload(reset = false)
+
+    fun refresh() = reload(reset = true)
+
+    private fun reload(reset: Boolean) {
+        feedJob?.cancel()
+        _loadingMore.value = false
+        val folder = _activeFolderId.value
+        feedJob = viewModelScope.launch {
             _loading.value = true
-            _firstFramePostKey.value = null
             runCatching {
-                val first = repo.loadNextBatch(_activeFolderId.value, settings.value, emptySet(), resetCursors = false)
-                val batch = if (first.posts.isNotEmpty()) first else {
-                    repo.loadNextBatch(_activeFolderId.value, settings.value, emptySet(), resetCursors = true)
-                }
+                // Read the committed preferences even if stateIn hasn't received the latest edit yet.
+                val filters = prefs.settings.first()
+                val first = repo.loadNextBatch(folder, filters, resetCursors = reset)
+                val batch = if (!reset && first.posts.isEmpty()) {
+                    repo.loadNextBatch(folder, filters, resetCursors = true)
+                } else first
+                ensureActive()
                 _rawPosts.value = batch.posts
                 _hasMore.value = batch.hasMore
                 currentFeedIndex = 0
-                if (batch.posts.firstOrNull()?.leadItem?.isVideoLike == false) {
-                    preloadScheduler.schedule(batch.posts, 0, settings.value.cellularAutoPlayMaxMb)
-                }
-                // Auto top-up if a folder only returned a few items so user doesn't stall immediately
-                if (batch.posts.size < 12 && batch.hasMore) {
-                    appendMoreInternal()
-                }
+                if (reset) _scrollToTopToken.update { it + 1 }
+                if (batch.posts.size < 12 && batch.hasMore) appendMoreInternal()
             }.onFailure {
+                ensureActive()
                 _events.tryEmit(FeedEvent.Toast("拉取失败：${it.message ?: "请检查网络/Clash"}"))
             }
+            ensureActive()
             _loading.value = false
-        }
-    }
-
-    fun refresh() {
-        if (_loading.value) return
-        viewModelScope.launch {
-            _loading.value = true
-            _firstFramePostKey.value = null
-            runCatching {
-                val res = repo.loadNextBatch(_activeFolderId.value, settings.value, emptySet(), resetCursors = true)
-                _rawPosts.value = res.posts
-                _hasMore.value = res.hasMore
-                currentFeedIndex = 0
-                _scrollToTopToken.update { it + 1 }
-                if (res.posts.firstOrNull()?.leadItem?.isVideoLike == false) {
-                    preloadScheduler.schedule(res.posts, 0, settings.value.cellularAutoPlayMaxMb)
-                }
-                if (res.posts.size < 12 && res.hasMore) {
-                    appendMoreInternal()
-                }
-            }.onFailure {
-                _events.tryEmit(FeedEvent.Toast("拉取失败：${it.message ?: "请检查网络/Clash"}"))
-            }
-            _loading.value = false
-        }
-    }
-
-    /** Called by VideoSurface once active video decodes its first frame (marks active stream). */
-    fun onActiveFirstFrame(postKey: String) {
-        _firstFramePostKey.value = postKey
-        val list = _rawPosts.value
-        val idx = list.indexOfFirst { it.postKey == postKey }
-        if (idx >= 0) {
-            val lead = list[idx].leadItem
-            if (lead.isVideoLike && lead.fileId > 0) {
-                td.setActiveStreamFile(lead.fileId)
-            }
-        }
-    }
-
-    /** Called once active video starts smoothly (1.2s after first frame or >=2s buffer). */
-    fun onActiveReadyToPreload(postKey: String) {
-        val list = _rawPosts.value
-        val idx = list.indexOfFirst { it.postKey == postKey }
-        if (idx >= 0) {
-            val nextVideo = list.drop(idx + 1).take(4).firstOrNull { it.leadItem.isVideoLike }
-            var prewarmedFileId = -1
-            if (nextVideo != null && nextVideo.leadItem.fileId > 0) {
-                val onWifi = preloadScheduler.isUnmeteredNetwork()
-                val maxBytes = settings.value.cellularAutoPlayMaxMb.toLong() * 1024L * 1024L
-                if (onWifi || nextVideo.leadItem.fileSizeBytes <= maxBytes) {
-                    prewarmedFileId = nextVideo.leadItem.fileId
-                    playerPool.prewarm(
-                        key = nextVideo.leadItem.messageKey,
-                        fileId = nextVideo.leadItem.fileId,
-                        fileSizeBytes = nextVideo.leadItem.fileSizeBytes,
-                        activeKey = list[idx].leadItem.messageKey
-                    )
-                }
-            }
-            preloadScheduler.schedule(
-                posts = list,
-                currentIndex = idx,
-                cellularMaxMb = settings.value.cellularAutoPlayMaxMb,
-                prewarmedFileId = prewarmedFileId
-            )
         }
     }
 
@@ -282,22 +225,15 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         if (list.isNotEmpty() && index in list.indices) {
             val post = list[index]
             viewModelScope.launch { repo.markSeen(post) }
-            if (post.leadItem.isVideoLike && post.leadItem.fileId > 0) {
-                // Immediately cancel previous active download so the new video gets 100% proxy bandwidth
-                td.setActiveStreamFile(post.leadItem.fileId)
-            } else {
-                _firstFramePostKey.value = post.postKey
-                preloadScheduler.schedule(list, index, settings.value.cellularAutoPlayMaxMb)
-            }
         }
         if (!_loading.value && !_loadingMore.value && _hasMore.value && index >= list.size - 6) {
-            viewModelScope.launch { appendMoreInternal() }
+            feedJob = viewModelScope.launch { appendMoreInternal() }
         }
     }
 
     fun retryLoadMore() {
         if (_loading.value || _loadingMore.value) return
-        viewModelScope.launch { appendMoreInternal() }
+        feedJob = viewModelScope.launch { appendMoreInternal() }
     }
 
     private suspend fun appendMoreInternal() {
@@ -319,6 +255,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+        currentCoroutineContext().ensureActive()
         _loadingMore.value = false
     }
 
@@ -532,7 +469,11 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logout() {
+        feedJob?.cancel()
+        _loading.value = false
+        _loadingMore.value = false
         viewModelScope.launch {
+            preloadScheduler.cancel()
             playerPool.releaseAll()
             td.logout()
             _rawPosts.value = emptyList()

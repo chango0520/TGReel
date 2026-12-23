@@ -1,8 +1,13 @@
 package app.tgreel.ui.feed
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,9 +41,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,6 +53,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -55,9 +61,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.tgreel.data.model.FeedPost
+import app.tgreel.data.model.MediaItem
 import app.tgreel.data.td.TdRepository
 import app.tgreel.playback.PlayerPool
 import app.tgreel.ui.theme.ReelColors
+import kotlin.math.abs
 
 /**
  * Single full-screen post page.
@@ -73,8 +81,8 @@ fun PostPage(
     isMuted: Boolean,
     playerPool: PlayerPool,
     td: TdRepository,
-    loadInitialPosition: suspend (app.tgreel.data.model.MediaItem) -> Long,
-    onSavePosition: (app.tgreel.data.model.MediaItem, Long) -> Unit,
+    loadInitialPosition: suspend (MediaItem) -> Long,
+    onSavePosition: (MediaItem, Long) -> Unit,
     onToggleLike: () -> Unit,
     onForceLike: () -> Unit,
     onToggleSave: () -> Unit,
@@ -82,8 +90,9 @@ fun PostPage(
     onToggleMute: () -> Unit,
     onToggleLandscape: () -> Unit,
     onOpenOriginal: () -> Unit,
-    onFirstFrameRendered: () -> Unit = {},
-    onReadyToPreload: () -> Unit = {}
+    pageOffset: () -> Float,
+    onActivate: (MediaItem) -> Unit,
+    onPreloadAllowed: (MediaItem, Boolean) -> Unit
 ) {
     val albumPagerState = rememberPagerState(pageCount = { post.items.size })
     var captionExpanded by remember(post.postKey) { mutableStateOf(false) }
@@ -107,8 +116,8 @@ fun PostPage(
                 loadInitialPosition = loadInitialPosition,
                 onSavePosition = onSavePosition,
                 onDoubleTapLike = onForceLike,
-                onFirstFrameRendered = onFirstFrameRendered,
-                onReadyToPreload = onReadyToPreload
+                onActivate = onActivate,
+                onPreloadAllowed = onPreloadAllowed
             )
         } else {
             HorizontalPager(
@@ -127,8 +136,8 @@ fun PostPage(
                     loadInitialPosition = loadInitialPosition,
                     onSavePosition = onSavePosition,
                     onDoubleTapLike = onForceLike,
-                    onFirstFrameRendered = onFirstFrameRendered,
-                    onReadyToPreload = onReadyToPreload
+                    onActivate = onActivate,
+                    onPreloadAllowed = onPreloadAllowed
                 )
             }
 
@@ -168,6 +177,12 @@ fun PostPage(
                     .navigationBarsPadding()
                     .padding(start = 16.dp, end = 78.dp, bottom = 68.dp)
                     .widthIn(max = 360.dp)
+                    .graphicsLayer {
+                        val distance = pageOffset().coerceIn(-1f, 1f)
+                        translationY = -distance * 22.dp.toPx()
+                        alpha = 1f - abs(distance) * 0.7f
+                    }
+                    .animateContentSize(tween(170))
                     .clickable(enabled = post.caption.isNotBlank()) { captionExpanded = !captionExpanded }
             ) {
                 Text(
@@ -199,7 +214,12 @@ fun PostPage(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 10.dp, bottom = 68.dp),
+                    .padding(end = 10.dp, bottom = 68.dp)
+                    .graphicsLayer {
+                        val distance = abs(pageOffset()).coerceIn(0f, 1f)
+                        alpha = 1f - distance * 0.65f
+                        translationX = distance * 12.dp.toPx()
+                    },
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -285,25 +305,29 @@ fun PostPage(
 
 @Composable
 private fun MediaSlideContent(
-    item: app.tgreel.data.model.MediaItem,
+    item: MediaItem,
     isActive: Boolean,
     isScreenVisible: Boolean,
     isLandscape: Boolean,
     isMuted: Boolean,
     playerPool: PlayerPool,
     td: TdRepository,
-    loadInitialPosition: suspend (app.tgreel.data.model.MediaItem) -> Long,
-    onSavePosition: (app.tgreel.data.model.MediaItem, Long) -> Unit,
+    loadInitialPosition: suspend (MediaItem) -> Long,
+    onSavePosition: (MediaItem, Long) -> Unit,
     onDoubleTapLike: () -> Unit,
-    onFirstFrameRendered: () -> Unit,
-    onReadyToPreload: () -> Unit
+    onActivate: (MediaItem) -> Unit,
+    onPreloadAllowed: (MediaItem, Boolean) -> Unit
 ) {
+    DisposableEffect(item, isActive, isScreenVisible) {
+        if (isActive && isScreenVisible) onActivate(item)
+        onDispose { }
+    }
     if (item.isVideoLike) {
-        var initialPos by remember(item.messageKey) { mutableLongStateOf(0L) }
-        LaunchedEffect(item.messageKey, isActive) {
-            if (isActive) {
-                initialPos = loadInitialPosition(item)
-            }
+        var initialPos by remember(item.messageKey) {
+            mutableStateOf<Long?>(if (item.durationSec < 15) 0L else null)
+        }
+        LaunchedEffect(item.messageKey) {
+            if (initialPos == null) initialPos = loadInitialPosition(item)
         }
         VideoSurface(
             item = item,
@@ -316,8 +340,7 @@ private fun MediaSlideContent(
             initialPositionMs = initialPos,
             onSavePosition = { pos -> onSavePosition(item, pos) },
             onDoubleTapLike = onDoubleTapLike,
-            onFirstFrameRendered = onFirstFrameRendered,
-            onReadyToPreload = onReadyToPreload
+            onPreloadAllowed = { onPreloadAllowed(item, it) }
         )
     } else {
         PhotoSlide(
@@ -336,10 +359,19 @@ private fun RailButton(
     tint: Color,
     onClick: () -> Unit
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        if (pressed) 0.86f else 1f, tween(if (pressed) 65 else 135), label = "railPress"
+    )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clickable(onClick = onClick)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 2.dp)
     ) {
         Icon(

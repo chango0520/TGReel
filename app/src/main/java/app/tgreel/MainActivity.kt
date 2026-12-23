@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -82,6 +83,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             TGReelTheme {
                 val authState by vm.authState.collectAsState()
+                val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+                val resumed = lifecycleState == Lifecycle.State.RESUMED
                 var currentTab by remember { mutableStateOf(AppTab.FEED) }
                 var isLandscape by remember { mutableStateOf(false) }
                 val snackbarHostState = remember { SnackbarHostState() }
@@ -146,7 +149,7 @@ class MainActivity : ComponentActivity() {
                             // NEVER refreshes video or loses scroll position!
                             FeedScreen(
                                 vm = vm,
-                                isFeedVisible = currentTab == AppTab.FEED,
+                                isFeedVisible = resumed && currentTab == AppTab.FEED,
                                 isLandscape = isLandscape && currentTab == AppTab.FEED,
                                 onToggleLandscape = { isLandscape = !isLandscape },
                                 onOpenSettings = {
@@ -192,7 +195,10 @@ class MainActivity : ComponentActivity() {
                                         label = "secondaryTab"
                                     ) { tab ->
                                         when (tab) {
-                                            AppTab.SAVED -> SavedScreen(vm = vm)
+                                            AppTab.SAVED -> SavedScreen(
+                                                vm = vm,
+                                                isVisible = resumed && currentTab == AppTab.SAVED
+                                            )
                                             AppTab.SETTINGS -> SettingsScreen(vm = vm)
                                             AppTab.FEED -> Box(Modifier.fillMaxSize())
                                         }
@@ -204,7 +210,7 @@ class MainActivity : ComponentActivity() {
                                 MinimalBottomBar(
                                     current = currentTab,
                                     onSelect = { tab ->
-                                        if (tab != AppTab.FEED) {
+                                        if (tab != currentTab && tab != AppTab.FEED) {
                                             vm.playerPool.pauseAll()
                                         }
                                         currentTab = tab
@@ -221,7 +227,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        (application as TGReelApp).playerPool.pauseAll()
+        (application as TGReelApp).preloadScheduler.cancel()
     }
 
     private fun applyLandscapeMode(landscape: Boolean) {

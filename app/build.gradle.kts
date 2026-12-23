@@ -13,8 +13,8 @@ android {
         applicationId = "app.tgreel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.5.0"
 
         ndk {
             // Only arm64-v8a for real modern Android devices — cuts APK size roughly in half.
@@ -24,6 +24,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val ciInstall = providers.gradleProperty("ciInstall").orNull == "true"
     val ciKeystorePath = System.getenv("KEYSTORE_PATH")
     val ciKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
     val ciKeyAlias = System.getenv("KEY_ALIAS")
@@ -32,7 +33,9 @@ android {
         !ciKeystorePassword.isNullOrBlank() &&
         !ciKeyAlias.isNullOrBlank() &&
         !ciKeyPassword.isNullOrBlank() &&
-        file(ciKeystorePath).exists()
+        file(ciKeystorePath).isFile
+
+    check(!ciInstall || hasCiKeystore) { "A persistent signing key is required for CI distribution" }
 
     signingConfigs {
         if (hasCiKeystore) {
@@ -48,6 +51,8 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            // Keep the installed package ID and signer, but avoid debugger overhead when browsing.
+            isDebuggable = !ciInstall
             isMinifyEnabled = false
             if (hasCiKeystore) {
                 signingConfig = signingConfigs.getByName("ciDebug")

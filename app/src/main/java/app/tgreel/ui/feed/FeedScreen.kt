@@ -1,5 +1,7 @@
 package app.tgreel.ui.feed
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -116,40 +119,20 @@ fun FeedScreen(
                 }
             }
 
-            VerticalPager(
-                state = pagerState,
-                beyondViewportPageCount = 1,
-                userScrollEnabled = isFeedVisible,
-                key = { idx -> posts.getOrNull(idx)?.postKey ?: idx },
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                val post = posts[page]
-                val isSettledActive = pagerState.settledPage == page
-                PostPage(
-                    post = post,
-                    isActive = isSettledActive,
-                    isScreenVisible = isFeedVisible,
-                    isLandscape = isLandscape,
-                    isMuted = isMuted,
-                    playerPool = vm.playerPool,
-                    td = vm.td,
-                    loadInitialPosition = { vm.loadInitialPosition(it) },
-                    onSavePosition = { item, pos -> vm.savePosition(item, pos) },
-                    onToggleLike = { vm.toggleLike(post) },
-                    onForceLike = { vm.forceLike(post) },
-                    onToggleSave = { vm.toggleSave(post) },
-                    onDislike = { vm.dislike(post) },
-                    onToggleMute = { vm.toggleMute() },
-                    onToggleLandscape = onToggleLandscape,
-                    onOpenOriginal = {
-                        vm.openOriginalMessage(post.chatId, post.primaryMessageId, post.albumId != 0L)
-                    },
-                    onFirstFrameRendered = { vm.onActiveFirstFrame(post.postKey) },
-                    onReadyToPreload = { vm.onActiveReadyToPreload(post.postKey) }
-                )
-            }
+            ReelPager(
+                vm = vm,
+                posts = posts,
+                pager = pagerState,
+                isVisible = isFeedVisible,
+                isLandscape = isLandscape,
+                isMuted = isMuted,
+                onToggleLandscape = onToggleLandscape
+            )
 
-            if (!isLandscape && pagerState.currentPage >= posts.lastIndex) {
+            val atEnd by remember(pagerState, posts.size) {
+                derivedStateOf { pagerState.currentPage >= pagerState.pageCount - 1 }
+            }
+            if (!isLandscape && atEnd) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -219,6 +202,9 @@ fun FeedScreen(
                 ) {
                     folders.forEach { folder ->
                         val active = folder.id == activeFolderId
+                        val emphasis by animateFloatAsState(
+                            if (active) 1f else 0f, tween(150), label = "folderSelection"
+                        )
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
@@ -227,19 +213,21 @@ fun FeedScreen(
                         ) {
                             Text(
                                 text = folder.title,
-                                color = if (active) Color.White else Color.White.copy(alpha = 0.6f),
-                                fontSize = if (active) 15.sp else 14.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.graphicsLayer { alpha = 0.6f + 0.4f * emphasis }
                             )
                             Spacer(Modifier.height(3.dp))
                             Box(
                                 modifier = Modifier
-                                    .width(if (active) 16.dp else 0.dp)
+                                    .width(16.dp)
                                     .height(2.dp)
-                                    .background(
-                                        if (active) Color.White else Color.Transparent,
-                                        RoundedCornerShape(1.dp)
-                                    )
+                                    .graphicsLayer {
+                                        scaleX = emphasis
+                                        alpha = emphasis
+                                    }
+                                    .background(Color.White, RoundedCornerShape(1.dp))
                             )
                         }
                     }

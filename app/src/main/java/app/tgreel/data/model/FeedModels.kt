@@ -135,11 +135,10 @@ data class AppSettings(
     /** Comma-separated ad/noise keywords to skip locally. */
     val mutedKeywords: String = ""
 ) {
-    val mutedKeywordList: List<String>
-        get() = mutedKeywords
-            .split(',', '，', '\n')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() }
+    val mutedKeywordList: List<String> = mutedKeywords
+        .split(',', '，', '\n')
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
 }
 
 sealed interface AuthUiState {

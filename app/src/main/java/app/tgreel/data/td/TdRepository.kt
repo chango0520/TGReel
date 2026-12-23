@@ -14,16 +14,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -55,6 +53,19 @@ class TdRepository(private val context: Context) {
     private val chatTitles = ConcurrentHashMap<Long, String>()
     private val chatMetaCache = ConcurrentHashMap<Long, ChatMeta>()
     private val folderChatsCache = ConcurrentHashMap<Int, Pair<Long, List<Long>>>()
+    internal val files = FileUpdates()
+    internal val streams = StreamDownloads(scope) { id, request ->
+        runCatching {
+            if (request == null) {
+                send(TdApi.CancelDownloadFile(id, false))
+            } else {
+                val before = files.latest(id)
+                val file = send(TdApi.DownloadFile(id, request.priority, request.offset, request.limit, false))
+                // A seek into cached bytes may return immediately without another UpdateFile.
+                files.publishResponse(file, before)
+            }
+        }
+    }
     private val thumbPathCache = ConcurrentHashMap<Int, String>()
 
     private data class ChatMeta(
@@ -202,6 +213,8 @@ class TdRepository(private val context: Context) {
 
     private suspend fun handleUpdate(update: TdApi.Update) {
         when (update) {
+            is TdApi.UpdateFile -> files.publish(update.file)
+
             is TdApi.UpdateAuthorizationState -> {
                 when (val s = update.authorizationState) {
                     is TdApi.AuthorizationStateWaitPhoneNumber -> {
@@ -282,13 +295,6 @@ class TdRepository(private val context: Context) {
     }
 
     fun getChatTitleMap(): Map<Long, String> = HashMap(chatTitles)
-
-    fun fileUpdates(fileId: Int): Flow<TdApi.File>? {
-        return client?.updates
-            ?.filterIsInstance<TdApi.UpdateFile>()
-            ?.map { it.file }
-            ?.filter { it.id == fileId }
-    }
 
     suspend fun <T : TdApi.Object> send(
         fn: TdApi.Function<T>,
@@ -579,88 +585,55 @@ class TdRepository(private val context: Context) {
         return runCatching { send(TdApi.GetFile(fileId)) }.getOrNull()
     }
 
-    fun getCachedThumbPath(fileId: Int): String? {
+    /** Local lookup for previously downloaded ranges outside LocalFile's current window. */
+    internal suspend fun downloadedPrefix(fileId: Int, offset: Long): Long = try {
+        send(TdApi.GetFileDownloadedPrefixSize(fileId, offset), timeoutMs = 250L).size
+    } catch (_: TimeoutCancellationException) {
+        0L
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: TdException) {
+        0L
+    }
+
+    suspend fun getCachedThumbPath(fileId: Int): String? {
         val path = thumbPathCache[fileId] ?: return null
-        return if (File(path).exists()) path else {
-            thumbPathCache.remove(fileId)
-            null
-        }
-    }
-
-    @Volatile
-    private var activeStreamFileId: Int = -1
-
-    fun isActiveStreamFile(fileId: Int): Boolean = fileId > 0 && fileId == activeStreamFileId
-
-    fun setActiveStreamFile(fileId: Int) {
-        val prev = activeStreamFileId
-        activeStreamFileId = fileId
-        if (prev > 0 && prev != fileId) {
-            cancelDownload(prev, onlyIfPending = false)
-        }
-    }
-
-    fun cancelDownload(fileId: Int, onlyIfPending: Boolean = false) {
-        if (fileId <= 0) return
-        scope.launch {
-            runCatching {
-                send(TdApi.CancelDownloadFile(fileId, onlyIfPending))
+        return withContext(Dispatchers.IO) {
+            if (File(path).isFile) path else {
+                thumbPathCache.remove(fileId, path)
+                null
             }
         }
     }
 
-    fun requestDownloadAsync(fileId: Int, priority: Int, offset: Long, limit: Long) {
-        scope.launch {
-            runCatching {
-                send(TdApi.DownloadFile(fileId, priority, offset, limit, false))
-            }
-        }
-    }
-
-    suspend fun downloadFileChunkSync(
+    suspend fun awaitFileDownloaded(
         fileId: Int,
-        priority: Int,
-        offset: Long,
-        limit: Long
+        timeoutMs: Long = 15_000L,
+        priority: Int = 24
     ): TdApi.File? {
-        return runCatching {
-            send(TdApi.DownloadFile(fileId, priority, offset, limit, true))
-        }.getOrNull()
-    }
+        fun complete(file: TdApi.File?) =
+            file?.local?.isDownloadingCompleted == true && file.local.path.isNotBlank()
 
-    suspend fun awaitFileDownloaded(fileId: Int, timeoutMs: Long = 15_000L): TdApi.File? {
-        val current = getFile(fileId)
-        if (current?.local?.isDownloadingCompleted == true && current.local.path.isNotBlank()) {
-            return current
-        }
-        requestDownloadAsync(fileId, priority = 24, offset = 0L, limit = 0L)
-        val updates = fileUpdates(fileId) ?: return current
-        return runCatching {
-            withTimeout(timeoutMs) {
-                updates.first { it.local.isDownloadingCompleted && it.local.path.isNotBlank() }
+        files.watch(fileId).use { watch ->
+            val current = getFile(fileId)
+            if (complete(current)) return current
+            return try {
+                withTimeoutOrNull(timeoutMs) {
+                    val result = send(TdApi.DownloadFile(fileId, priority, 0L, 0L, false))
+                    if (complete(result)) result else watch.updates.first { complete(it) }
+                } ?: getFile(fileId)?.takeIf { complete(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
-        }.getOrNull() ?: getFile(fileId)
+        }
     }
 
     suspend fun awaitThumbnailFile(fileId: Int, timeoutMs: Long = 8_000L): String? {
         getCachedThumbPath(fileId)?.let { return it }
-        val current = getFile(fileId)
-        if (current?.local?.isDownloadingCompleted == true && current.local.path.isNotBlank()) {
-            thumbPathCache[fileId] = current.local.path
-            return current.local.path
-        }
-        requestDownloadAsync(fileId, priority = 28, offset = 0L, limit = 0L)
-        val updates = fileUpdates(fileId) ?: return current?.local?.path?.takeIf { it.isNotBlank() }
-        val file = runCatching {
-            withTimeout(timeoutMs) {
-                updates.first { it.local.isDownloadingCompleted && it.local.path.isNotBlank() }
-            }
-        }.getOrNull() ?: getFile(fileId)
-        val path = file?.local?.path?.takeIf { it.isNotBlank() }
-        if (path != null) {
-            thumbPathCache[fileId] = path
-        }
-        return path
+        val file = awaitFileDownloaded(fileId, timeoutMs, priority = 14) ?: return null
+        return file.local.path.also { thumbPathCache[fileId] = it }
     }
 
     // ---- Saved Messages (Favorites) ----

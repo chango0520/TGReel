@@ -7,13 +7,8 @@ import app.tgreel.data.repo.FeedRepository
 import app.tgreel.data.td.TdRepository
 import app.tgreel.playback.PlayerPool
 import app.tgreel.playback.PreloadScheduler
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 
 class TGReelApp : Application() {
-
-    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var prefs: AppPrefs
         private set
@@ -35,6 +30,6 @@ class TGReelApp : Application() {
         tdRepository = TdRepository(this)
         feedRepository = FeedRepository(tdRepository, database.feedDao())
         playerPool = PlayerPool(this, tdRepository, maxPlayers = 2)
-        preloadScheduler = PreloadScheduler(this, tdRepository, appScope)
+        preloadScheduler = PreloadScheduler(this, tdRepository, playerPool)
     }
 }
