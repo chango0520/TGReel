@@ -17,8 +17,8 @@ android {
         versionName = "0.1.0"
 
         ndk {
-            // Keep APK lean: arm64-v8a covers modern phones, x86_64 covers emulators.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Only arm64-v8a for real modern Android devices — cuts APK size roughly in half.
+            abiFilters += listOf("arm64-v8a")
         }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
