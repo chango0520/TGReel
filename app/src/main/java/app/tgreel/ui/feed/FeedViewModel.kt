@@ -233,14 +233,25 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Called by VideoSurface once active video decodes its first frame — starts preload + warm player #2. */
+    /** Called by VideoSurface once active video decodes its first frame (marks active stream). */
     fun onActiveFirstFrame(postKey: String) {
         _firstFramePostKey.value = postKey
         val list = _rawPosts.value
         val idx = list.indexOfFirst { it.postKey == postKey }
         if (idx >= 0) {
+            val lead = list[idx].leadItem
+            if (lead.isVideoLike && lead.fileId > 0) {
+                td.setActiveStreamFile(lead.fileId)
+            }
+        }
+    }
+
+    /** Called once active video has >= 4s buffered ahead so prewarm never steals active bandwidth. */
+    fun onActiveReadyToPreload(postKey: String) {
+        val list = _rawPosts.value
+        val idx = list.indexOfFirst { it.postKey == postKey }
+        if (idx >= 0) {
             preloadScheduler.schedule(list, idx, settings.value.cellularAutoPlayMaxMb)
-            // Warm adjacent next video on player #2 (paused & muted) on Wi-Fi or below cellular cap
             val nextVideo = list.drop(idx + 1).take(3).firstOrNull { it.leadItem.isVideoLike }
             if (nextVideo != null) {
                 val onWifi = preloadScheduler.isUnmeteredNetwork()
@@ -264,7 +275,10 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         if (list.isNotEmpty() && index in list.indices) {
             val post = list[index]
             viewModelScope.launch { repo.markSeen(post) }
-            if (!post.leadItem.isVideoLike) {
+            if (post.leadItem.isVideoLike && post.leadItem.fileId > 0) {
+                // Immediately cancel previous active download so the new video gets 100% proxy bandwidth
+                td.setActiveStreamFile(post.leadItem.fileId)
+            } else {
                 _firstFramePostKey.value = post.postKey
                 preloadScheduler.schedule(list, index, settings.value.cellularAutoPlayMaxMb)
             }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -60,8 +61,7 @@ import app.tgreel.ui.theme.ReelColors
 
 /**
  * Single full-screen post page.
- * Handles both single media and TG albums (mediaAlbumId) via an inner HorizontalPager.
- * No `userScrollEnabled` lock needed — PhotoSlide selectively consumes gestures only when zooming/panning!
+ * Album count badge sits cleanly below the top bar so it never collides with the filter icon.
  */
 @kotlin.OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -82,7 +82,8 @@ fun PostPage(
     onToggleMute: () -> Unit,
     onToggleLandscape: () -> Unit,
     onOpenOriginal: () -> Unit,
-    onFirstFrameRendered: () -> Unit = {}
+    onFirstFrameRendered: () -> Unit = {},
+    onReadyToPreload: () -> Unit = {}
 ) {
     val albumPagerState = rememberPagerState(pageCount = { post.items.size })
     var captionExpanded by remember(post.postKey) { mutableStateOf(false) }
@@ -99,13 +100,15 @@ fun PostPage(
                 item = item,
                 isActive = isActive,
                 isScreenVisible = isScreenVisible,
+                isLandscape = isLandscape,
                 isMuted = isMuted,
                 playerPool = playerPool,
                 td = td,
                 loadInitialPosition = loadInitialPosition,
                 onSavePosition = onSavePosition,
                 onDoubleTapLike = onForceLike,
-                onFirstFrameRendered = onFirstFrameRendered
+                onFirstFrameRendered = onFirstFrameRendered,
+                onReadyToPreload = onReadyToPreload
             )
         } else {
             HorizontalPager(
@@ -117,24 +120,29 @@ fun PostPage(
                     item = item,
                     isActive = isActive && albumPagerState.settledPage == pageIndex,
                     isScreenVisible = isScreenVisible,
+                    isLandscape = isLandscape,
                     isMuted = isMuted,
                     playerPool = playerPool,
                     td = td,
                     loadInitialPosition = loadInitialPosition,
                     onSavePosition = onSavePosition,
                     onDoubleTapLike = onForceLike,
-                    onFirstFrameRendered = onFirstFrameRendered
+                    onFirstFrameRendered = onFirstFrameRendered,
+                    onReadyToPreload = onReadyToPreload
                 )
             }
 
+            // Positioned cleanly below the top folder bar (zero overlap with filter icon!)
             Text(
                 text = "${albumPagerState.currentPage + 1}/${post.items.size}",
                 color = Color.White,
                 fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = if (isLandscape) 16.dp else 56.dp, end = 16.dp)
-                    .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                    .statusBarsPadding()
+                    .padding(top = if (isLandscape) 16.dp else 54.dp, end = 14.dp)
+                    .background(Color.Black.copy(alpha = 0.52f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             )
         }
@@ -144,10 +152,10 @@ fun PostPage(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(140.dp)
+                    .height(170.dp)
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f))
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
                         )
                     )
             )
@@ -158,7 +166,7 @@ fun PostPage(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .navigationBarsPadding()
-                    .padding(start = 16.dp, end = 84.dp, bottom = 74.dp)
+                    .padding(start = 16.dp, end = 78.dp, bottom = 68.dp)
                     .widthIn(max = 360.dp)
                     .clickable(enabled = post.caption.isNotBlank()) { captionExpanded = !captionExpanded }
             ) {
@@ -191,8 +199,8 @@ fun PostPage(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 10.dp, bottom = 76.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(end = 10.dp, bottom = 68.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 RailButton(
@@ -280,13 +288,15 @@ private fun MediaSlideContent(
     item: app.tgreel.data.model.MediaItem,
     isActive: Boolean,
     isScreenVisible: Boolean,
+    isLandscape: Boolean,
     isMuted: Boolean,
     playerPool: PlayerPool,
     td: TdRepository,
     loadInitialPosition: suspend (app.tgreel.data.model.MediaItem) -> Long,
     onSavePosition: (app.tgreel.data.model.MediaItem, Long) -> Unit,
     onDoubleTapLike: () -> Unit,
-    onFirstFrameRendered: () -> Unit
+    onFirstFrameRendered: () -> Unit,
+    onReadyToPreload: () -> Unit
 ) {
     if (item.isVideoLike) {
         var initialPos by remember(item.messageKey) { mutableLongStateOf(0L) }
@@ -299,13 +309,15 @@ private fun MediaSlideContent(
             item = item,
             isActive = isActive,
             isScreenVisible = isScreenVisible,
+            isLandscape = isLandscape,
             isMuted = isMuted,
             playerPool = playerPool,
             td = td,
             initialPositionMs = initialPos,
             onSavePosition = { pos -> onSavePosition(item, pos) },
             onDoubleTapLike = onDoubleTapLike,
-            onFirstFrameRendered = onFirstFrameRendered
+            onFirstFrameRendered = onFirstFrameRendered,
+            onReadyToPreload = onReadyToPreload
         )
     } else {
         PhotoSlide(
@@ -334,7 +346,7 @@ private fun RailButton(
             imageVector = icon,
             contentDescription = label,
             tint = tint,
-            modifier = Modifier.size(28.dp)
+            modifier = Modifier.size(25.dp)
         )
         Spacer(Modifier.height(2.dp))
         Text(

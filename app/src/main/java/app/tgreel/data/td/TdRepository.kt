@@ -587,6 +587,26 @@ class TdRepository(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var activeStreamFileId: Int = -1
+
+    fun setActiveStreamFile(fileId: Int) {
+        val prev = activeStreamFileId
+        activeStreamFileId = fileId
+        if (prev > 0 && prev != fileId) {
+            cancelDownload(prev, onlyIfPending = false)
+        }
+    }
+
+    fun cancelDownload(fileId: Int, onlyIfPending: Boolean = false) {
+        if (fileId <= 0) return
+        scope.launch {
+            runCatching {
+                send(TdApi.CancelDownloadFile(fileId, onlyIfPending))
+            }
+        }
+    }
+
     fun requestDownloadAsync(fileId: Int, priority: Int, offset: Long, limit: Long) {
         scope.launch {
             runCatching {

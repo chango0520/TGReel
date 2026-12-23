@@ -77,16 +77,14 @@ class PlayerPool(
     @Synchronized
     fun prewarm(key: String, fileId: Int, fileSizeBytes: Long, activeKey: String?) {
         if (key == activeKey || fileId <= 0) return
-        val uri = TdLibDataSource.buildUri(fileId, fileSizeBytes)
+        val uri = TdLibDataSource.buildUri(fileId, fileSizeBytes, TdLibDataSource.PRIORITY_PREWARM)
         val existing = busy[key]
-        if (existing != null && existing.currentMediaItem?.localConfiguration?.uri == uri) {
+        if (existing != null && existing.currentMediaItem?.localConfiguration?.uri?.lastPathSegment == fileId.toString()) {
             return
         }
-        // Only prewarm if doing so will NOT evict the active player!
         val canUseExtraSlot = idle.isNotEmpty() || created < maxPlayers || busy.keys.any { it != activeKey }
         if (!canUseExtraSlot) return
 
-        // Move any stale non-active busy player out before acquiring
         if (busy.size >= maxPlayers && activeKey != null) {
             val staleKey = busy.keys.firstOrNull { it != activeKey && it != key }
             if (staleKey != null) {
@@ -98,7 +96,7 @@ class PlayerPool(
         exo.volume = 0f
         exo.playWhenReady = false
         exo.playbackParameters = PlaybackParameters(1.0f)
-        if (exo.currentMediaItem?.localConfiguration?.uri != uri) {
+        if (exo.currentMediaItem?.localConfiguration?.uri?.lastPathSegment != fileId.toString()) {
             exo.setMediaItem(ExoMediaItem.fromUri(uri))
             exo.prepare()
         }

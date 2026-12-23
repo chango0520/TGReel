@@ -16,9 +16,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Tune
@@ -38,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -96,20 +99,17 @@ fun FeedScreen(
                 }
             }
         } else {
-            // Preserve exact feed page across tab switches (刷刷 <-> 收藏/设置)!
             val pagerState = rememberPagerState(
                 initialPage = vm.currentFeedIndex.coerceIn(0, (posts.size - 1).coerceAtLeast(0)),
                 pageCount = { posts.size }
             )
 
-            // Only reset to page 0 when user explicitly switches folder or taps refresh
             LaunchedEffect(scrollToTopToken) {
                 if (scrollToTopToken > 0 && posts.isNotEmpty() && pagerState.currentPage != 0) {
                     pagerState.scrollToPage(0)
                 }
             }
 
-            // Settle-aware paging: avoids spinning up decoders while flinging past videos
             LaunchedEffect(pagerState.settledPage, posts.size, isFeedVisible) {
                 if (posts.isNotEmpty() && isFeedVisible) {
                     vm.onPageSettled(pagerState.settledPage.coerceIn(0, posts.lastIndex), true)
@@ -144,17 +144,17 @@ fun FeedScreen(
                     onOpenOriginal = {
                         vm.openOriginalMessage(post.chatId, post.primaryMessageId, post.albumId != 0L)
                     },
-                    onFirstFrameRendered = { vm.onActiveFirstFrame(post.postKey) }
+                    onFirstFrameRendered = { vm.onActiveFirstFrame(post.postKey) },
+                    onReadyToPreload = { vm.onActiveReadyToPreload(post.postKey) }
                 )
             }
 
-            // Honest subtle footer status when user reaches the last currently-loaded item
             if (!isLandscape && pagerState.currentPage >= posts.lastIndex) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(bottom = 60.dp)
+                        .padding(bottom = 66.dp)
                 ) {
                     when {
                         loadingMore -> Text(
@@ -188,44 +188,74 @@ fun FeedScreen(
             }
         }
 
-        // Ultra-minimal top Chat Folder tabs + subtle filter button (hidden in landscape fullscreen)
+        // Top gradient scrim + Chat Folder bar with clean separation from the filter icon
         if (!isLandscape) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(92.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Black.copy(alpha = 0.58f), Color.Transparent)
+                        )
+                    )
+            )
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
+                        .padding(end = 8.dp)
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     folders.forEach { folder ->
                         val active = folder.id == activeFolderId
-                        Text(
-                            text = folder.title,
-                            color = if (active) Color.White else Color.White.copy(alpha = 0.55f),
-                            fontSize = if (active) 16.sp else 15.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
                                 .clickable { vm.selectFolder(folder.id) }
-                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                        )
+                                .padding(horizontal = 2.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = folder.title,
+                                color = if (active) Color.White else Color.White.copy(alpha = 0.6f),
+                                fontSize = if (active) 15.sp else 14.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(if (active) 16.dp else 0.dp)
+                                    .height(2.dp)
+                                    .background(
+                                        if (active) Color.White else Color.Transparent,
+                                        RoundedCornerShape(1.dp)
+                                    )
+                            )
+                        }
                     }
                 }
-                IconButton(onClick = { showFilterSheet = true }) {
+                val hasActiveFilter = settings.mediaFilter != MediaFilter.ALL || settings.maxDurationSec > 0
+                IconButton(
+                    onClick = { showFilterSheet = true },
+                    modifier = Modifier
+                        .size(34.dp)
+                        .background(Color.Black.copy(alpha = 0.32f), CircleShape)
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = "筛选",
-                        tint = Color.White.copy(
-                            alpha = if (settings.mediaFilter != MediaFilter.ALL || settings.maxDurationSec > 0) 1f else 0.7f
-                        ),
-                        modifier = Modifier.size(22.dp)
+                        tint = if (hasActiveFilter) Color(0xFF4DA8FF) else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }

@@ -6,16 +6,33 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -119,15 +136,14 @@ class MainActivity : ComponentActivity() {
                     Scaffold(
                         containerColor = ReelColors.Black,
                         snackbarHost = { SnackbarHost(snackbarHostState) }
-                    ) { innerPadding ->
+                    ) { _ ->
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(ReelColors.Black)
-                                .padding(bottom = 0.dp)
                         ) {
-                            // Keep FeedScreen mounted (paused & SurfaceView detached when hidden)
-                            // so switching tabs NEVER loses scroll position or reloads the video!
+                            // Keep FeedScreen permanently mounted underneath so switching tabs
+                            // NEVER refreshes video or loses scroll position!
                             FeedScreen(
                                 vm = vm,
                                 isFeedVisible = currentTab == AppTab.FEED,
@@ -139,21 +155,47 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
 
-                            if (currentTab != AppTab.FEED) {
+                            // Smooth horizontal slide + fade overlay for Saved / Settings
+                            AnimatedVisibility(
+                                visible = currentTab != AppTab.FEED,
+                                enter = slideInHorizontally(
+                                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                    initialOffsetX = { (it * 0.14f).toInt() }
+                                ) + fadeIn(tween(180)),
+                                exit = slideOutHorizontally(
+                                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                    targetOffsetX = { (it * 0.14f).toInt() }
+                                ) + fadeOut(tween(150))
+                            ) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .background(ReelColors.Black)
                                         .clickable(
-                                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                            interactionSource = remember { MutableInteractionSource() },
                                             indication = null,
                                             onClick = {}
                                         )
                                 ) {
-                                    when (currentTab) {
-                                        AppTab.SAVED -> SavedScreen(vm = vm)
-                                        AppTab.SETTINGS -> SettingsScreen(vm = vm)
-                                        AppTab.FEED -> Unit
+                                    AnimatedContent(
+                                        targetState = currentTab,
+                                        transitionSpec = {
+                                            val forward = targetState.ordinal > initialState.ordinal
+                                            (slideInHorizontally(tween(200, easing = FastOutSlowInEasing)) {
+                                                if (forward) (it * 0.12f).toInt() else -(it * 0.12f).toInt()
+                                            } + fadeIn(tween(160))) togetherWith (
+                                                slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) {
+                                                    if (forward) -(it * 0.12f).toInt() else (it * 0.12f).toInt()
+                                                } + fadeOut(tween(140))
+                                            )
+                                        },
+                                        label = "secondaryTab"
+                                    ) { tab ->
+                                        when (tab) {
+                                            AppTab.SAVED -> SavedScreen(vm = vm)
+                                            AppTab.SETTINGS -> SettingsScreen(vm = vm)
+                                            AppTab.FEED -> Box(Modifier.fillMaxSize())
+                                        }
                                     }
                                 }
                             }
@@ -179,7 +221,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Immediately pause playback when app goes to background to save battery & data.
         (application as TGReelApp).playerPool.pauseAll()
     }
 
@@ -206,25 +247,69 @@ private fun MinimalBottomBar(
     onSelect: (AppTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(Color.Black.copy(alpha = if (current == AppTab.FEED) 0.52f else 0.96f))
+            .background(Color.Black.copy(alpha = if (current == AppTab.FEED) 0.72f else 0.96f))
             .navigationBarsPadding()
-            .height(52.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        AppTab.entries.forEach { tab ->
-            val active = tab == current
-            Text(
-                text = tab.label,
-                color = if (active) Color.White else Color.White.copy(alpha = 0.5f),
-                fontSize = 15.sp,
-                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+        // Subtle seam hairline on Saved/Settings (on Feed, the interactive seek bar sits right here!)
+        if (current != AppTab.FEED) {
+            Box(
                 modifier = Modifier
-                    .clickable { onSelect(tab) }
-                    .padding(horizontal = 24.dp, vertical = 10.dp)
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(ReelColors.Hairline)
+            )
+        }
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+        ) {
+            val tabWidth = maxWidth / AppTab.entries.size
+            val indicatorOffset by animateDpAsState(
+                targetValue = tabWidth * current.ordinal + (tabWidth - 20.dp) / 2,
+                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                label = "tabIndicator"
+            )
+
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppTab.entries.forEach { tab ->
+                    val active = tab == current
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onSelect(tab) }
+                    ) {
+                        Text(
+                            text = tab.label,
+                            color = if (active) Color.White else Color.White.copy(alpha = 0.5f),
+                            fontSize = 15.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+
+            // Sliding active pill indicator
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(bottom = 7.dp)
+                    .offset(x = indicatorOffset)
+                    .width(20.dp)
+                    .height(2.dp)
+                    .background(Color.White, RoundedCornerShape(1.dp))
             )
         }
     }

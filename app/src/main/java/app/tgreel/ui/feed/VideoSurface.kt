@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +48,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -68,15 +70,15 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 /**
- * Low-power, OSS-best-practice SurfaceView video player:
- *  - 3-stage instant visual loading: minithumbnail -> cached thumbFileId -> smooth fade to SurfaceView.
- *  - Settle-aware: only binds & plays when [isActive] (pager settled on this page).
- *  - Tab-switch keep-alive: when [isScreenVisible] flips false, pauses without stop/clearMediaItems
- *    and detaches SurfaceView so zero punch-hole leak occurs and returning resumes instantly!
- *  - Clean surface detach (`view.player = null`) in `onRelease` prevents Media3 stuck-frame bug (#1433).
- *  - Gesture detector keyed on `poolKey` (never torn down mid-press when player initializes).
+ * Low-power SurfaceView video player with:
+ *  - 3-stage instant visual loading: minithumbnail -> cached thumbFileId -> smooth SurfaceView fade.
+ *  - Instant promotion of prewarmed player #2 (compares fileId path segment, boosts TDLib priority to 32).
+ *  - Buffer-cushion gate: notifies [onReadyToPreload] only after >= 4s buffered so active video
+ *    keeps 100% of proxy bandwidth until playback is safe.
+ *  - Seam-aligned interactive seek bar sitting directly on the caption / bottom-bar divider.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -84,6 +86,7 @@ fun VideoSurface(
     item: MediaItem,
     isActive: Boolean,
     isScreenVisible: Boolean,
+    isLandscape: Boolean,
     isMuted: Boolean,
     playerPool: PlayerPool,
     td: TdRepository,
@@ -91,6 +94,7 @@ fun VideoSurface(
     onSavePosition: (Long) -> Unit,
     onDoubleTapLike: () -> Unit,
     onFirstFrameRendered: () -> Unit = {},
+    onReadyToPreload: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -99,6 +103,7 @@ fun VideoSurface(
 
     var player by remember(poolKey) { mutableStateOf<ExoPlayer?>(null) }
     var firstFrameRendered by remember(poolKey) { mutableStateOf(false) }
+    var preloadTriggered by remember(poolKey) { mutableStateOf(false) }
     var isBuffering by remember(poolKey) { mutableStateOf(false) }
     var showSpinner by remember(poolKey) { mutableStateOf(false) }
     var errorMessage by remember(poolKey) { mutableStateOf<String?>(null) }
@@ -118,7 +123,6 @@ fun VideoSurface(
         }
     }
 
-    // Warm crisp medium thumbnail immediately (also works for preloaded adjacent pages)
     LaunchedEffect(item.thumbFileId) {
         val tid = item.thumbFileId ?: return@LaunchedEffect
         if (tid > 0 && thumbPath == null) {
@@ -126,7 +130,6 @@ fun VideoSurface(
         }
     }
 
-    // Delay buffering spinner 450ms so instant prewarmed switches never flash a spinner
     LaunchedEffect(isBuffering, isActive, errorMessage) {
         if (isBuffering && isActive && errorMessage == null) {
             delay(450)
@@ -148,18 +151,31 @@ fun VideoSurface(
         }
     }
 
-    // Acquire/play strictly when active & visible; keep-alive pause on tab switch!
+    // Gate preload/prewarm behind a real >=4s buffer cushion so slow proxies prioritize the current video
+    LaunchedEffect(player, isActive, isScreenVisible, firstFrameRendered) {
+        val p = player ?: return@LaunchedEffect
+        if (!isActive || !isScreenVisible || preloadTriggered) return@LaunchedEffect
+        while (!preloadTriggered) {
+            val aheadMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)
+            if (firstFrameRendered && (aheadMs >= 4_000L || !p.isLoading)) {
+                preloadTriggered = true
+                onReadyToPreload()
+                break
+            }
+            delay(350)
+        }
+    }
+
     DisposableEffect(poolKey, isActive, isScreenVisible, retryToken) {
         if (!isActive) {
             onDispose { }
         } else if (!isScreenVisible) {
-            // Switching tabs (刷刷 -> 收藏/设置): pause without clearing buffers so return is instant!
             playerPool.pauseKeepAlive(poolKey)
             player = null
             onDispose { }
         } else {
             val exo = playerPool.acquire(poolKey)
-            val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes)
+            val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes, TdLibDataSource.PRIORITY_PLAY)
             errorMessage = null
             isBuffering = exo.playbackState == Player.STATE_BUFFERING
 
@@ -173,11 +189,6 @@ fun VideoSurface(
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     isBuffering = playbackState == Player.STATE_BUFFERING
-                    if (playbackState == Player.STATE_READY && !firstFrameRendered) {
-                        // Safety fallback if surface was already displaying last frame on resume
-                        firstFrameRendered = true
-                        onFirstFrameRendered()
-                    }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -189,8 +200,11 @@ fun VideoSurface(
             exo.volume = if (currentMuted || item.kind == MediaKind.ANIMATION) 0f else 1f
             exo.playbackParameters = PlaybackParameters(1.0f)
 
-            val needsPrepare = retryToken > 0 || exo.currentMediaItem?.localConfiguration?.uri != uri
+            val existingFileId = exo.currentMediaItem?.localConfiguration?.uri?.lastPathSegment
+            val needsPrepare = retryToken > 0 || existingFileId != item.fileId.toString()
             firstFrameRendered = false
+            preloadTriggered = false
+
             if (needsPrepare) {
                 isBuffering = true
                 exo.setMediaItem(ExoMediaItem.fromUri(uri))
@@ -200,6 +214,8 @@ fun VideoSurface(
                 }
                 exo.prepare()
             } else {
+                // Promoting a prewarmed player #2: immediately boost TDLib to active streaming priority (32, continuous)!
+                td.requestDownloadAsync(item.fileId, TdLibDataSource.PRIORITY_PLAY, 0L, 0L)
                 isBuffering = exo.playbackState == Player.STATE_BUFFERING
                 if (exo.playbackState == Player.STATE_READY) {
                     onFirstFrameRendered()
@@ -212,7 +228,6 @@ fun VideoSurface(
             onDispose {
                 exo.removeListener(listener)
                 exo.playbackParameters = PlaybackParameters(1.0f)
-                // Only full-release if the user scrolled away; if just hidden for tab switch, pauseKeepAlive!
                 if (!isScreenVisible) {
                     playerPool.pauseKeepAlive(poolKey)
                 } else {
@@ -272,7 +287,6 @@ fun VideoSurface(
                 )
             }
     ) {
-        // Hardware-overlay SurfaceView mounted strictly while active & visible
         if (isActive && isScreenVisible && player != null) {
             val exo = player!!
             AndroidView(
@@ -289,14 +303,12 @@ fun VideoSurface(
                     if (view.player !== exo) view.player = exo
                 },
                 onRelease = { view ->
-                    // Explicitly clear Surface association to prevent stuck frames when reusing pool slots
                     view.player = null
                 },
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        // Smooth cover fade-out once first decoded frame lands (zero black flash)
         AnimatedVisibility(
             visible = !firstFrameRendered || !isScreenVisible || !isActive,
             enter = fadeIn(tween(0)),
@@ -322,7 +334,6 @@ fun VideoSurface(
             }
         }
 
-        // Subtle delayed buffering spinner
         if (showSpinner) {
             CircularProgressIndicator(
                 color = Color.White.copy(alpha = 0.78f),
@@ -333,7 +344,6 @@ fun VideoSurface(
             )
         }
 
-        // Honest inline retry on decoder/stream failure
         if (errorMessage != null && isActive) {
             Column(
                 modifier = Modifier
@@ -350,7 +360,6 @@ fun VideoSurface(
             }
         }
 
-        // Paused glyph
         AnimatedVisibility(
             visible = isPaused && isActive && isScreenVisible && errorMessage == null,
             enter = fadeIn(tween(120)),
@@ -365,14 +374,13 @@ fun VideoSurface(
             )
         }
 
-        // 2x speed indicator pill
         AnimatedVisibility(
             visible = isFastForward,
             enter = fadeIn(tween(100)),
             exit = fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 64.dp)
+                .padding(top = 84.dp)
         ) {
             Text(
                 text = "2.0x 快进",
@@ -384,33 +392,42 @@ fun VideoSurface(
             )
         }
 
-        // Isolated hairline seek bar (never recomposes parent PostPage!)
+        // Interactive seek bar positioned EXACTLY on the seam between caption & bottom nav bar!
         if (isActive && isScreenVisible && player != null && item.kind == MediaKind.VIDEO) {
-            HairlineSeekBar(
+            SeamSeekBar(
                 player = player!!,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = if (isLandscape) 10.dp else 40.dp)
             )
         }
     }
 }
 
 @Composable
-private fun HairlineSeekBar(
+private fun SeamSeekBar(
     player: ExoPlayer,
     modifier: Modifier = Modifier
 ) {
-    var progress by remember { mutableFloatStateOf(0f) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var dragging by remember { mutableStateOf(false) }
+    var progress by remember(player) { mutableFloatStateOf(0f) }
+    var bufferedProgress by remember(player) { mutableFloatStateOf(0f) }
+    var durationMs by remember(player) { mutableLongStateOf(0L) }
+    var dragging by remember(player) { mutableStateOf(false) }
 
     LaunchedEffect(player) {
         while (true) {
             if (!dragging) {
                 val dur = player.duration.takeIf { it > 0L } ?: 0L
                 durationMs = dur
-                progress = if (dur > 0L) (player.currentPosition.toFloat() / dur).coerceIn(0f, 1f) else 0f
+                if (dur > 0L) {
+                    progress = (player.currentPosition.toFloat() / dur).coerceIn(0f, 1f)
+                    bufferedProgress = (player.bufferedPosition.toFloat() / dur).coerceIn(0f, 1f)
+                } else {
+                    progress = 0f
+                    bufferedProgress = 0f
+                }
             }
             delay(250)
         }
@@ -418,36 +435,94 @@ private fun HairlineSeekBar(
 
     Box(
         modifier = modifier
-            .height(22.dp)
-            .pointerInput(player) {
-                detectHorizontalDragGestures(
-                    onDragStart = { dragging = true },
-                    onDragEnd = {
-                        if (durationMs > 0L) {
-                            player.seekTo((progress * durationMs).toLong())
+    ) {
+        // Floating time indicator above the divider while scrubbing
+        AnimatedVisibility(
+            visible = dragging && durationMs > 0L,
+            enter = fadeIn(tween(80)),
+            exit = fadeOut(tween(120)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(bottom = 26.dp)
+        ) {
+            val previewMs = (progress * durationMs).toLong()
+            Text(
+                text = "${formatTime(previewMs)} / ${formatTime(durationMs)}",
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            )
+        }
+
+        // Generous 24dp invisible touch zone centered right over the divider seam (y = bottom - 12dp)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(24.dp)
+                .pointerInput(player) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            dragging = true
+                            progress = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        },
+                        onDragEnd = {
+                            if (durationMs > 0L) {
+                                player.seekTo((progress * durationMs).toLong())
+                            }
+                            dragging = false
+                        },
+                        onDragCancel = { dragging = false },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            progress = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                         }
-                        dragging = false
-                    },
-                    onDragCancel = { dragging = false },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        progress = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    )
+                }
+                .drawBehind {
+                    val barHeight = if (dragging) 4.dp.toPx() else 2.dp.toPx()
+                    val centerY = size.height / 2f
+                    val topY = centerY - barHeight / 2f
+
+                    // Base track
+                    drawRect(
+                        color = Color.White.copy(alpha = 0.16f),
+                        topLeft = Offset(0f, topY),
+                        size = Size(size.width, barHeight)
+                    )
+                    // Buffered track
+                    if (bufferedProgress > 0f) {
+                        drawRect(
+                            color = Color.White.copy(alpha = 0.34f),
+                            topLeft = Offset(0f, topY),
+                            size = Size(size.width * bufferedProgress, barHeight)
+                        )
                     }
-                )
-            }
-            .drawBehind {
-                val barHeight = if (dragging) 4.dp.toPx() else 2.dp.toPx()
-                val y = size.height - barHeight
-                drawRect(
-                    color = Color.White.copy(alpha = 0.22f),
-                    topLeft = Offset(0f, y),
-                    size = Size(size.width, barHeight)
-                )
-                drawRect(
-                    color = Color.White.copy(alpha = if (dragging) 0.95f else 0.72f),
-                    topLeft = Offset(0f, y),
-                    size = Size(size.width * progress, barHeight)
-                )
-            }
-    )
+                    // Active playback track
+                    drawRect(
+                        color = Color.White.copy(alpha = if (dragging) 0.98f else 0.85f),
+                        topLeft = Offset(0f, topY),
+                        size = Size(size.width * progress, barHeight)
+                    )
+                    // Crisp thumb dot while scrubbing
+                    if (dragging) {
+                        drawCircle(
+                            color = Color.White,
+                            radius = 5.5.dp.toPx(),
+                            center = Offset(size.width * progress, centerY)
+                        )
+                    }
+                }
+        )
+    }
+}
+
+private fun formatTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", min, sec)
 }
