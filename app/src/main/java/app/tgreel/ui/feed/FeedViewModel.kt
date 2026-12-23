@@ -243,7 +243,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
             val existingKeys = _rawPosts.value.map { it.postKey }.toSet()
             val res = repo.loadNextBatch(
                 folderId = _activeFolderId.value,
-                settings = settings.value,
+                settings = prefs.settings.first(),
                 existingPostKeys = existingKeys,
                 resetCursors = false
             )

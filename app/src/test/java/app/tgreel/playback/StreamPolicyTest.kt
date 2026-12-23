@@ -97,4 +97,19 @@ class StreamPolicyTest {
         yield()
         assertEquals(listOf(2 to null, 1 to StreamRequest(32, 123, 0)), sent)
     }
+
+    @Test
+    fun promotingWarmTailProbeRestartsAtByteZero() = runTest {
+        val sent = mutableListOf<Pair<Int, StreamRequest?>>()
+        val downloads = StreamDownloads(this) { id, request -> sent.add(id to request) }
+        downloads.select(StreamPlan(active = 1, warm = 2, warmBytes = 1024))
+        downloads.request(2, 9_500, 10_000)
+        yield()
+        downloads.select(StreamPlan(active = 2))
+        yield()
+        assertEquals(
+            listOf(2 to StreamRequest(20, 9_500, 500), 1 to null, 2 to StreamRequest(32, 0, 0)),
+            sent
+        )
+    }
 }

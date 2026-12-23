@@ -17,6 +17,7 @@ internal class StreamDownloads(
     private val current = MutableStateFlow(StreamPlan())
     val plan = current.asStateFlow()
     private val requests = mutableMapOf<Int, StreamRequest>()
+    private val sizes = mutableMapOf<Int, Long>()
     private val locks = Array(8) { Mutex() }
 
     @Synchronized
@@ -27,19 +28,25 @@ internal class StreamDownloads(
         for (id in listOf(previous.active, previous.warm, previous.later)) {
             if (id > 0 && !next.owns(id)) {
                 requests.remove(id)
+                sizes.remove(id)
                 dispatch(id, null)
             }
         }
         // Upgrade an in-flight prefix immediately, even if ExoPlayer is still consuming RAM.
+        // If warm only probed an MP4 tail index, start from byte 0 rather than pulling the tail at priority 32.
         if (next.active != previous.active && requests.containsKey(next.active)) {
-            val offset = requests.getValue(next.active).offset
-            request(next.active, offset, Long.MAX_VALUE)
+            val old = requests.getValue(next.active)
+            val wasTailProbe = previous.warm == next.active && previous.warmBytes > 0L &&
+                old.offset >= previous.warmBytes
+            val offset = if (wasTailProbe) 0L else old.offset
+            request(next.active, offset, sizes[next.active] ?: Long.MAX_VALUE)
         }
-        if (next.later > 0) request(next.later, 0, Long.MAX_VALUE)
+        if (next.later > 0) request(next.later, 0, sizes[next.later] ?: Long.MAX_VALUE)
     }
 
     @Synchronized
     fun request(id: Int, position: Long, size: Long, retry: Boolean = false) {
+        if (size in 1 until Long.MAX_VALUE) sizes[id] = size
         val request = current.value.request(id, position, size) ?: return
         val old = requests[id]
         if (!retry && old != null && old.priority == request.priority && old.offset <= position &&
@@ -51,7 +58,7 @@ internal class StreamDownloads(
 
     private fun dispatch(id: Int, request: StreamRequest?) {
         scope.launch {
-            locks[id % locks.size].withLock {
+            locks[(id and Int.MAX_VALUE) % locks.size].withLock {
                 // A queued cancel must never hit a file that has since become active again.
                 val valid = synchronized(this@StreamDownloads) {
                     if (request == null) !current.value.owns(id) else requests[id] === request

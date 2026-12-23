@@ -64,10 +64,12 @@ jobs:
             fi
             signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
             report=$("$signer" verify --print-certs "$previous/app-debug.apk")
-            expected=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "$report")
+            expected=$(awk '/^(Signer (#[0-9]+|\([^)]*\))|V[0-9.]+ Signer:) certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$report" | sort -u)
           fi
           if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::Expected exactly one valid reference certificate SHA-256."
+            echo "apksigner: ${signer:-<none>}"
+            printf '%s\n' "${report:-<empty>}"
             exit 1
           fi
           echo "sha256=$expected" >> "$GITHUB_OUTPUT"
@@ -112,9 +114,11 @@ jobs:
           apk=app/build/outputs/apk/debug/app-debug.apk
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
           report=$("$signer" verify --print-certs "$apk")
-          actual=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}' <<< "$report")
+          actual=$(awk '/^(Signer (#[0-9]+|\([^)]*\))|V[0-9.]+ Signer:) certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$report" | sort -u)
           if [[ "$actual" != "$cert" ]]; then
             echo "::error::APK signer differs from the configured keystore."
+            echo "apksigner: ${signer:-<none>}"
+            printf '%s\n' "${report:-<empty>}"
             exit 1
           fi
           echo "APK certificate SHA-256: $actual" >> "$GITHUB_STEP_SUMMARY"

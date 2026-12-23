@@ -133,6 +133,7 @@ class PlayerPool(
 
     @Synchronized
     fun release(key: String) {
+        if (warmKey == key) warmKey = null
         val player = busy.remove(key) ?: return
         recordPosition(key, player)
         player.playWhenReady = false

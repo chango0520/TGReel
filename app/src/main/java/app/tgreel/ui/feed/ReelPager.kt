@@ -73,7 +73,7 @@ internal fun ReelPager(
             snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 550f),
             snapPositionalThreshold = 0.35f
         ),
-        key = { posts[it].postKey },
+        key = { posts.getOrNull(it)?.postKey ?: it },
         modifier = Modifier.fillMaxSize()
     ) { page ->
         val post = posts[page]
