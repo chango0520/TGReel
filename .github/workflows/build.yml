@@ -26,12 +26,16 @@ jobs:
           gradle-version: "8.8"
 
       - name: Restore persistent debug keystore
-        if: ${{ secrets.DEBUG_KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/tgreel-ci.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/tgreel-ci.jks" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/tgreel-ci.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/tgreel-ci.jks" >> "$GITHUB_ENV"
+            echo "Persistent CI debug keystore restored."
+          else
+            echo "No DEBUG_KEYSTORE_BASE64 secret configured; using default debug keystore."
+          fi
 
       - name: Run Unit Tests
         run: gradle testDebugUnitTest --stacktrace
