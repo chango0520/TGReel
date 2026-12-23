@@ -6,6 +6,8 @@ import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem as ExoMediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -14,11 +16,13 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import app.tgreel.data.td.TdRepository
 
 /**
- * Minimal 2-instance LRU ExoPlayer pool designed for single-column vertical feed:
- *  - Max 2 players (active + warm next) — vastly lower RAM & decoder overhead than TGFeed's 6.
- *  - Hardware decoding only (zero bundled FFmpeg bloat).
- *  - Records position ledger BEFORE stop/release so resume positions are never lost.
- *  - Releases idle player completely after [IDLE_TRIM_DELAY_MS] to reclaim native buffers.
+ * 2-instance LRU ExoPlayer pool engineered for instant swipe switching & low power:
+ *  - Player #1: active video (prepared + playing).
+ *  - Player #2: pre-warmed adjacent next video (prepared, muted, paused) so swiping down
+ *    skips codec/manifest initialization delay!
+ *  - Supports [pauseKeepAlive] for tab switching (刷刷 <-> 收藏/设置) without stop/clearMediaItems
+ *    so returning to 刷刷 resumes the exact frame instantly with zero re-buffer.
+ *  - Releases idle players completely after [IDLE_TRIM_DELAY_MS] to reclaim native buffers.
  */
 @OptIn(UnstableApi::class)
 class PlayerPool(
@@ -51,14 +55,53 @@ class PlayerPool(
                 val oldest = busy.entries.first()
                 recordPosition(oldest.key, oldest.value)
                 busy.remove(oldest.key)
-                destroy(oldest.value)
-                createPlayer().also { created++ }
+                // Reuse the evicted instance after stopping it cleanly instead of tearing down
+                // and recreating native codec threads every swipe.
+                oldest.value.apply {
+                    playWhenReady = false
+                    stop()
+                    clearMediaItems()
+                }
             }
             else -> createPlayer().also { created++ }
         }
 
         busy[key] = player
         return player
+    }
+
+    /**
+     * Pre-warms the next video on player #2 (paused & muted) without touching player #1.
+     * Safe to call repeatedly; no-op if already prepared with the same URI.
+     */
+    @Synchronized
+    fun prewarm(key: String, fileId: Int, fileSizeBytes: Long, activeKey: String?) {
+        if (key == activeKey || fileId <= 0) return
+        val uri = TdLibDataSource.buildUri(fileId, fileSizeBytes)
+        val existing = busy[key]
+        if (existing != null && existing.currentMediaItem?.localConfiguration?.uri == uri) {
+            return
+        }
+        // Only prewarm if doing so will NOT evict the active player!
+        val canUseExtraSlot = idle.isNotEmpty() || created < maxPlayers || busy.keys.any { it != activeKey }
+        if (!canUseExtraSlot) return
+
+        // Move any stale non-active busy player out before acquiring
+        if (busy.size >= maxPlayers && activeKey != null) {
+            val staleKey = busy.keys.firstOrNull { it != activeKey && it != key }
+            if (staleKey != null) {
+                release(staleKey)
+            }
+        }
+
+        val exo = acquire(key)
+        exo.volume = 0f
+        exo.playWhenReady = false
+        exo.playbackParameters = PlaybackParameters(1.0f)
+        if (exo.currentMediaItem?.localConfiguration?.uri != uri) {
+            exo.setMediaItem(ExoMediaItem.fromUri(uri))
+            exo.prepare()
+        }
     }
 
     @Synchronized
@@ -73,6 +116,14 @@ class PlayerPool(
         return lastPositions[key] ?: 0L
     }
 
+    /** Pauses without stopping/clearing so returning from another tab resumes instantly. */
+    @Synchronized
+    fun pauseKeepAlive(key: String) {
+        val player = busy[key] ?: return
+        recordPosition(key, player)
+        player.playWhenReady = false
+    }
+
     @Synchronized
     fun release(key: String) {
         val player = busy.remove(key) ?: return
@@ -85,14 +136,11 @@ class PlayerPool(
     }
 
     @Synchronized
-    fun releaseAllExcept(keepKey: String?) {
-        val toRelease = busy.keys.filter { it != keepKey }
-        toRelease.forEach { release(it) }
-    }
-
-    @Synchronized
     fun pauseAll() {
-        busy.values.forEach { it.playWhenReady = false }
+        busy.forEach { (k, p) ->
+            recordPosition(k, p)
+            p.playWhenReady = false
+        }
     }
 
     @Synchronized
@@ -135,10 +183,10 @@ class PlayerPool(
     private fun createPlayer(): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 2_500,
+                /* minBufferMs = */ 2_000,
                 /* maxBufferMs = */ 15_000,
-                /* bufferForPlaybackMs = */ 500,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_500
+                /* bufferForPlaybackMs = */ 400,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_200
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -152,7 +200,7 @@ class PlayerPool(
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
-            .setHandleAudioBecomingNoisy(true) // Auto-pause when headphones/Bluetooth disconnect
+            .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -165,7 +213,7 @@ class PlayerPool(
     }
 
     companion object {
-        private const val IDLE_TRIM_DELAY_MS = 15_000L
-        private const val MAX_POSITION_LEDGER = 100
+        private const val IDLE_TRIM_DELAY_MS = 25_000L
+        private const val MAX_POSITION_LEDGER = 120
     }
 }

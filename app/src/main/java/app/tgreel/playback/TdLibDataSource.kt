@@ -42,12 +42,16 @@ class TdLibDataSource(
     private var currentPath: String? = null
     private var opened: Boolean = false
 
+    @Volatile
+    private var closed: Boolean = false
+
     // Cached verified contiguous window to eliminate per-read IPC calls
     private var cachedWinStart: Long = 0L
     private var cachedWinEnd: Long = 0L
     private var cachedCompleted: Boolean = false
 
     override fun open(dataSpec: DataSpec): Long {
+        closed = false
         uri = dataSpec.uri
         fileId = dataSpec.uri.lastPathSegment?.toIntOrNull()
             ?: throw IOException("Invalid TDLib URI: ${dataSpec.uri}")
@@ -97,7 +101,7 @@ class TdLibDataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
-        if (Thread.currentThread().isInterrupted) {
+        if (closed || Thread.currentThread().isInterrupted) {
             throw IOException("Read interrupted")
         }
 
@@ -128,7 +132,7 @@ class TdLibDataSource(
     private fun awaitMoreBytes(targetPos: Long): Long {
         var attempts = 0
         while (true) {
-            if (Thread.currentThread().isInterrupted) {
+            if (closed || Thread.currentThread().isInterrupted) {
                 throw IOException("Read interrupted")
             }
 
@@ -140,14 +144,15 @@ class TdLibDataSource(
                 if (updates != null) {
                     withTimeoutOrNull(WAIT_UPDATE_TIMEOUT_MS) {
                         updates.first { f ->
-                            val avail = availableFrom(f, targetPos)
-                            avail > 0L
+                            closed || availableFrom(f, targetPos) > 0L
                         }
                     } ?: td.getFile(fileId)
                 } else {
                     td.downloadFileChunkSync(fileId, PRIORITY_PLAY, targetPos, reqLen)
                 }
             }
+
+            if (closed) throw IOException("DataSource closed")
 
             if (updatedFile != null) {
                 updateWindowCache(updatedFile)
@@ -167,6 +172,7 @@ class TdLibDataSource(
     override fun getUri(): Uri? = uri
 
     override fun close() {
+        closed = true
         uri = null
         resetWindowCache()
         closeHandle()

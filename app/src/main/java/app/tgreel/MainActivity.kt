@@ -126,26 +126,45 @@ class MainActivity : ComponentActivity() {
                                 .background(ReelColors.Black)
                                 .padding(bottom = 0.dp)
                         ) {
-                            when (currentTab) {
-                                AppTab.FEED -> FeedScreen(
-                                    vm = vm,
-                                    isFeedVisible = true,
-                                    isLandscape = isLandscape,
-                                    onToggleLandscape = { isLandscape = !isLandscape },
-                                    onOpenSettings = {
-                                        vm.playerPool.pauseAll()
-                                        currentTab = AppTab.SETTINGS
+                            // Keep FeedScreen mounted (paused & SurfaceView detached when hidden)
+                            // so switching tabs NEVER loses scroll position or reloads the video!
+                            FeedScreen(
+                                vm = vm,
+                                isFeedVisible = currentTab == AppTab.FEED,
+                                isLandscape = isLandscape && currentTab == AppTab.FEED,
+                                onToggleLandscape = { isLandscape = !isLandscape },
+                                onOpenSettings = {
+                                    vm.playerPool.pauseAll()
+                                    currentTab = AppTab.SETTINGS
+                                }
+                            )
+
+                            if (currentTab != AppTab.FEED) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(ReelColors.Black)
+                                        .clickable(
+                                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                            indication = null,
+                                            onClick = {}
+                                        )
+                                ) {
+                                    when (currentTab) {
+                                        AppTab.SAVED -> SavedScreen(vm = vm)
+                                        AppTab.SETTINGS -> SettingsScreen(vm = vm)
+                                        AppTab.FEED -> Unit
                                     }
-                                )
-                                AppTab.SAVED -> SavedScreen(vm = vm)
-                                AppTab.SETTINGS -> SettingsScreen(vm = vm)
+                                }
                             }
 
-                            if (!isLandscape) {
+                            if (!isLandscape || currentTab != AppTab.FEED) {
                                 MinimalBottomBar(
                                     current = currentTab,
                                     onSelect = { tab ->
-                                        if (tab != AppTab.FEED) vm.playerPool.pauseAll()
+                                        if (tab != AppTab.FEED) {
+                                            vm.playerPool.pauseAll()
+                                        }
                                         currentTab = tab
                                     },
                                     modifier = Modifier.align(Alignment.BottomCenter)

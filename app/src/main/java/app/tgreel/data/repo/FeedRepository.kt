@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface SaveResult {
     data object Removed : SaveResult
@@ -29,11 +30,17 @@ sealed interface SaveResult {
     data object SavedLocallyOnly : SaveResult
 }
 
+data class FeedBatchResult(
+    val posts: List<FeedPost>,
+    val hasMore: Boolean
+)
+
 class FeedRepository(
     private val td: TdRepository,
     private val dao: FeedDao
 ) {
-    private val fetchSemaphore = Semaphore(3) // Low concurrency for battery & FloodWait safety
+    private val fetchSemaphore = Semaphore(3)
+    private val exhaustedChatsByFolder = ConcurrentHashMap<Int, MutableSet<Long>>()
 
     val likedKeys: Flow<List<String>> = dao.observeLikedKeys()
     val savedPostKeys: Flow<List<String>> = dao.observeSavedPostKeys()
@@ -44,65 +51,95 @@ class FeedRepository(
     suspend fun loadNextBatch(
         folderId: Int,
         settings: AppSettings,
+        existingPostKeys: Set<String> = emptySet(),
         resetCursors: Boolean = false
-    ): List<FeedPost> {
-        val rawChatIds = td.getChatsForFolder(folderId, limit = 120)
+    ): FeedBatchResult {
+        if (resetCursors) {
+            exhaustedChatsByFolder[folderId]?.clear()
+        }
+        val rawChatIds = td.getChatsForFolder(folderId, limit = 200, forceRefresh = resetCursors)
         val filteredChats = if (settings.selectedChatIds.isNotEmpty()) {
             rawChatIds.filter { it in settings.selectedChatIds }
         } else {
             rawChatIds
         }
-        if (filteredChats.isEmpty()) return emptyList()
+        if (filteredChats.isEmpty()) return FeedBatchResult(emptyList(), hasMore = false)
 
-        // Shuffle chat slice so reopening doesn't always hit the same top 10 chats
-        val targets = filteredChats.shuffled().take(12)
-        val collected = coroutineScope {
-            targets.map { chatId ->
-                async {
-                    fetchSemaphore.withPermit {
-                        val cursor = if (resetCursors) 0L else (dao.getCursor(chatId)?.oldestMessageId ?: 0L)
-                        val (items, nextCursor) = td.fetchMediaFromChat(chatId, cursor, limit = 30)
-                        if (nextCursor != 0L && nextCursor != cursor) {
-                            dao.upsertCursor(
-                                ChatCursorEntity(
-                                    chatId = chatId,
-                                    oldestMessageId = nextCursor,
-                                    lastFetchedAtMs = System.currentTimeMillis()
-                                )
-                            )
-                        } else if (items.isEmpty() && cursor != 0L) {
-                            // Reached bottom of chat history — wrap back to newest on next cycle
-                            dao.deleteCursor(chatId)
-                        }
-                        items
-                    }
-                }
-            }.awaitAll().flatten()
+        val exhausted = exhaustedChatsByFolder.getOrPut(folderId) {
+            java.util.Collections.newSetFromMap(ConcurrentHashMap())
         }
-
-        if (collected.isEmpty()) return emptyList()
-
         val disliked = dao.getAllDislikedKeys().toSet()
         val seen = dao.getAllSeenKeys().toSet()
         val liked = dao.observeLikedKeys().first().toSet()
         val saved = dao.observeSavedPostKeys().first().toSet()
         val weights = dao.getAllTasteWeights().associate { it.featureKey to it.score }
 
-        val grouped = TdMessageMapper.groupIntoPosts(
-            items = collected,
-            chatTitles = td.getChatTitleMap(),
-            dislikedKeys = disliked,
-            likedKeys = liked,
-            savedPostKeys = saved
-        ).filter { LocalTasteRanker.passesFilters(it, settings) }
+        val triedThisCall = HashSet<Long>()
+        var freshPosts: List<FeedPost> = emptyList()
 
-        if (grouped.isEmpty()) return emptyList()
+        // Try up to 3 slices if the first slice consists of empty/text-only/already-loaded chats.
+        repeat(3) {
+            if (freshPosts.size >= 8) return@repeat
+            val remaining = filteredChats.filter { it !in exhausted && it !in triedThisCall }
+            if (remaining.isEmpty()) return@repeat
 
-        // Prefer unseen items so reopening always shows fresh content; fall back cleanly if exhausted.
-        val unseen = grouped.filter { post -> post.items.none { it.contentKey in seen } }
-        val pool = unseen.ifEmpty { grouped }
+            val targets = remaining.shuffled().take(12)
+            triedThisCall.addAll(targets)
 
-        return LocalTasteRanker.rankAndInterleave(pool, weights)
+            val collected = coroutineScope {
+                targets.map { chatId ->
+                    async {
+                        fetchSemaphore.withPermit {
+                            val cursor = if (resetCursors) 0L else (dao.getCursor(chatId)?.oldestMessageId ?: 0L)
+                            val res = td.fetchMediaFromChat(chatId, cursor, limit = 35)
+                            if (res.succeeded) {
+                                if (res.nextCursor != 0L && res.nextCursor != cursor) {
+                                    dao.upsertCursor(
+                                        ChatCursorEntity(
+                                            chatId = chatId,
+                                            oldestMessageId = res.nextCursor,
+                                            lastFetchedAtMs = System.currentTimeMillis()
+                                        )
+                                    )
+                                } else {
+                                    // End of history for this chat in this scroll session
+                                    exhausted.add(chatId)
+                                    if (cursor != 0L) {
+                                        dao.deleteCursor(chatId)
+                                    }
+                                }
+                            }
+                            res.items
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+
+            if (collected.isEmpty()) return@repeat
+
+            val grouped = TdMessageMapper.groupIntoPosts(
+                items = collected,
+                chatTitles = td.getChatTitleMap(),
+                dislikedKeys = disliked,
+                likedKeys = liked,
+                savedPostKeys = saved
+            )
+                .filter { LocalTasteRanker.passesFilters(it, settings) }
+                .filter { it.postKey !in existingPostKeys }
+
+            if (grouped.isEmpty()) return@repeat
+
+            // Prefer unseen posts, but seamlessly fall back to older non-duplicate posts so paging never stalls!
+            val unseen = grouped.filter { post -> post.items.none { it.contentKey in seen } }
+            val roundPool = if (unseen.size >= 3) unseen else grouped
+            val ranked = LocalTasteRanker.rankAndInterleave(roundPool, weights)
+
+            val seenNow = HashSet<String>(freshPosts.map { it.postKey })
+            freshPosts = freshPosts + ranked.filter { seenNow.add(it.postKey) }
+        }
+
+        val hasMore = filteredChats.any { it !in exhausted }
+        return FeedBatchResult(freshPosts, hasMore)
     }
 
     /** Load ALL existing videos & photos straight from Telegram Saved Messages. */
@@ -147,7 +184,6 @@ class FeedRepository(
         }
     }
 
-    /** Content-level dislike (by fileUniqueId), unrelated to source chat. */
     suspend fun dislike(post: FeedPost) {
         val now = System.currentTimeMillis()
         dao.addDisliked(post.allContentKeys.map { DislikedMediaEntity(it, now) })
@@ -159,10 +195,6 @@ class FeedRepository(
         adjustTaste(post, -LocalTasteRanker.WEIGHT_DISLIKE)
     }
 
-    /**
-     * Forward directly to Telegram Saved Messages.
-     * When the source chat forbids forwarding/saving, automatically save the `t.me` link instead.
-     */
     suspend fun toggleSaveToSavedMessages(post: FeedPost, save: Boolean): Result<SaveResult> {
         if (!save) {
             val existing = dao.getSavedByPostKey(post.postKey)
@@ -174,7 +206,8 @@ class FeedRepository(
         }
 
         val lead = post.leadItem
-        val thumbPath = lead.thumbFileId?.let { td.getFile(it)?.local?.path }?.takeIf { it.isNotBlank() }
+        val thumbPath = lead.thumbFileId?.let { td.getCachedThumbPath(it) ?: td.getFile(it)?.local?.path }
+            ?.takeIf { it.isNotBlank() }
             ?: lead.localPath
 
         if (post.canBeSaved) {
@@ -204,7 +237,6 @@ class FeedRepository(
             }
         }
 
-        // Protected content (or forward rejected): fall back to saving the t.me message link!
         val link = td.getMessageLink(post.chatId, post.primaryMessageId, post.albumId != 0L)
         val savedMsgId = if (link != null) {
             td.sendLinkToSavedMessages(post.chatTitle, post.caption, link).getOrDefault(0L)

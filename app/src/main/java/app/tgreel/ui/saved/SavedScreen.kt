@@ -85,20 +85,19 @@ fun SavedScreen(vm: FeedViewModel) {
             initialPage = startIdx.coerceIn(0, savedPosts.lastIndex),
             pageCount = { savedPosts.size }
         )
-        var innerZoomed by remember { mutableStateOf(false) }
 
         Box(modifier = Modifier.fillMaxSize().background(ReelColors.Black)) {
             VerticalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
-                userScrollEnabled = !innerZoomed,
                 key = { idx -> savedPosts.getOrNull(idx)?.postKey ?: idx },
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val post = savedPosts[page]
                 PostPage(
                     post = post,
-                    isActive = pagerState.currentPage == page,
+                    isActive = pagerState.settledPage == page,
+                    isScreenVisible = true,
                     isLandscape = false,
                     isMuted = isMuted,
                     playerPool = vm.playerPool,
@@ -113,9 +112,6 @@ fun SavedScreen(vm: FeedViewModel) {
                     onToggleLandscape = {},
                     onOpenOriginal = {
                         vm.openOriginalMessage(post.chatId, post.primaryMessageId, post.albumId != 0L)
-                    },
-                    onZoomChanged = { zoomed ->
-                        if (pagerState.currentPage == page) innerZoomed = zoomed
                     }
                 )
             }

@@ -13,8 +13,8 @@ android {
         applicationId = "app.tgreel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         ndk {
             // Only arm64-v8a for real modern Android devices — cuts APK size roughly in half.
@@ -24,10 +24,34 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val ciKeystorePath = System.getenv("KEYSTORE_PATH")
+    val ciKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
+    val ciKeyAlias = System.getenv("KEY_ALIAS")
+    val ciKeyPassword = System.getenv("KEY_PASSWORD")
+    val hasCiKeystore = !ciKeystorePath.isNullOrBlank() &&
+        !ciKeystorePassword.isNullOrBlank() &&
+        !ciKeyAlias.isNullOrBlank() &&
+        !ciKeyPassword.isNullOrBlank() &&
+        file(ciKeystorePath).exists()
+
+    signingConfigs {
+        if (hasCiKeystore) {
+            create("ciDebug") {
+                storeFile = file(ciKeystorePath!!)
+                storePassword = ciKeystorePassword
+                keyAlias = ciKeyAlias
+                keyPassword = ciKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
             isMinifyEnabled = false
+            if (hasCiKeystore) {
+                signingConfig = signingConfigs.getByName("ciDebug")
+            }
         }
         release {
             isMinifyEnabled = true

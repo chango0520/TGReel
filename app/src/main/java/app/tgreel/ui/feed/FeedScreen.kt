@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -57,11 +58,13 @@ fun FeedScreen(
     val folders by vm.folders.collectAsState()
     val activeFolderId by vm.activeFolderId.collectAsState()
     val loading by vm.loading.collectAsState()
+    val loadingMore by vm.loadingMore.collectAsState()
+    val hasMore by vm.hasMore.collectAsState()
     val isMuted by vm.isMuted.collectAsState()
     val connectionLabel by vm.connectionLabel.collectAsState()
     val settings by vm.settings.collectAsState()
+    val scrollToTopToken by vm.scrollToTopToken.collectAsState()
 
-    var isInnerZoomed by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
 
     Box(
@@ -93,26 +96,39 @@ fun FeedScreen(
                 }
             }
         } else {
-            val pagerState = rememberPagerState(pageCount = { posts.size })
+            // Preserve exact feed page across tab switches (刷刷 <-> 收藏/设置)!
+            val pagerState = rememberPagerState(
+                initialPage = vm.currentFeedIndex.coerceIn(0, (posts.size - 1).coerceAtLeast(0)),
+                pageCount = { posts.size }
+            )
 
-            LaunchedEffect(pagerState.currentPage, posts.size) {
-                if (posts.isNotEmpty()) {
-                    vm.loadMoreIfNeeded(pagerState.currentPage.coerceIn(0, posts.lastIndex))
+            // Only reset to page 0 when user explicitly switches folder or taps refresh
+            LaunchedEffect(scrollToTopToken) {
+                if (scrollToTopToken > 0 && posts.isNotEmpty() && pagerState.currentPage != 0) {
+                    pagerState.scrollToPage(0)
+                }
+            }
+
+            // Settle-aware paging: avoids spinning up decoders while flinging past videos
+            LaunchedEffect(pagerState.settledPage, posts.size, isFeedVisible) {
+                if (posts.isNotEmpty() && isFeedVisible) {
+                    vm.onPageSettled(pagerState.settledPage.coerceIn(0, posts.lastIndex), true)
                 }
             }
 
             VerticalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
-                userScrollEnabled = !isInnerZoomed,
+                userScrollEnabled = isFeedVisible,
                 key = { idx -> posts.getOrNull(idx)?.postKey ?: idx },
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val post = posts[page]
-                val active = isFeedVisible && pagerState.currentPage == page
+                val isSettledActive = pagerState.settledPage == page
                 PostPage(
                     post = post,
-                    isActive = active,
+                    isActive = isSettledActive,
+                    isScreenVisible = isFeedVisible,
                     isLandscape = isLandscape,
                     isMuted = isMuted,
                     playerPool = vm.playerPool,
@@ -128,13 +144,47 @@ fun FeedScreen(
                     onOpenOriginal = {
                         vm.openOriginalMessage(post.chatId, post.primaryMessageId, post.albumId != 0L)
                     },
-                    onFirstFrameRendered = { vm.onActiveFirstFrame(post.postKey) },
-                    onZoomChanged = { zoomed ->
-                        if (pagerState.currentPage == page) {
-                            isInnerZoomed = zoomed
-                        }
-                    }
+                    onFirstFrameRendered = { vm.onActiveFirstFrame(post.postKey) }
                 )
+            }
+
+            // Honest subtle footer status when user reaches the last currently-loaded item
+            if (!isLandscape && pagerState.currentPage >= posts.lastIndex) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 60.dp)
+                ) {
+                    when {
+                        loadingMore -> Text(
+                            "正在加载更多…",
+                            color = Color.White.copy(alpha = 0.7f),
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                        hasMore -> Text(
+                            "继续加载",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                                .clickable { vm.retryLoadMore() }
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                        else -> Text(
+                            "已刷完本组 · 点此重刷",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                                .clickable { vm.refresh() }
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                    }
+                }
             }
         }
 

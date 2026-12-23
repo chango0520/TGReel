@@ -53,6 +53,22 @@ class TdRepository(private val context: Context) {
     val connectionLabel: StateFlow<String> = _connectionLabel.asStateFlow()
 
     private val chatTitles = ConcurrentHashMap<Long, String>()
+    private val chatMetaCache = ConcurrentHashMap<Long, ChatMeta>()
+    private val folderChatsCache = ConcurrentHashMap<Int, Pair<Long, List<Long>>>()
+    private val thumbPathCache = ConcurrentHashMap<Int, String>()
+
+    private data class ChatMeta(
+        val chatId: Long,
+        val title: String,
+        val isGroupOrChannel: Boolean,
+        val isChannel: Boolean
+    )
+
+    data class ChatFetchResult(
+        val items: List<MediaItem>,
+        val nextCursor: Long,
+        val succeeded: Boolean
+    )
 
     @Volatile
     var myUserId: Long = 0L
@@ -67,6 +83,7 @@ class TdRepository(private val context: Context) {
         private const val FAMILY_CHATS = "chats"
         private const val TD_TIMEOUT_MS = 12_000L
         private const val AUTH_TIMEOUT_MS = 60_000L
+        private const val FOLDER_CACHE_TTL_MS = 5 * 60_000L
         private const val LOCAL_PROBE_TIMEOUT_MS = 250
         private val LOCAL_PROXY_PROBE_PORTS = listOf(7890, 7897, 10808, 10809)
 
@@ -227,11 +244,19 @@ class TdRepository(private val context: Context) {
             }
 
             is TdApi.UpdateNewChat -> {
-                chatTitles[update.chat.id] = update.chat.title.orEmpty()
+                val chat = update.chat
+                val title = chat.title.orEmpty()
+                chatTitles[chat.id] = title
+                val isGroupOrChannel = chat.type is TdApi.ChatTypeSupergroup || chat.type is TdApi.ChatTypeBasicGroup
+                val isChannel = (chat.type as? TdApi.ChatTypeSupergroup)?.isChannel == true
+                chatMetaCache[chat.id] = ChatMeta(chat.id, title, isGroupOrChannel, isChannel)
             }
 
             is TdApi.UpdateChatTitle -> {
                 chatTitles[update.chatId] = update.title.orEmpty()
+                chatMetaCache[update.chatId]?.let { old ->
+                    chatMetaCache[update.chatId] = old.copy(title = update.title.orEmpty())
+                }
             }
 
             is TdApi.UpdateConnectionState -> {
@@ -381,6 +406,9 @@ class TdRepository(private val context: Context) {
         runCatching { send(TdApi.LogOut()) }
         myUserId = 0L
         chatTitles.clear()
+        chatMetaCache.clear()
+        folderChatsCache.clear()
+        thumbPathCache.clear()
         _folders.value = listOf(ChatFolderItem(0, "全部"))
     }
 
@@ -417,7 +445,19 @@ class TdRepository(private val context: Context) {
 
     // ---- Chats & Media Fetching ----
 
-    private suspend fun ensureChatsLoaded(chatList: TdApi.ChatList, targetCount: Int = 100) {
+    private suspend fun getChatMeta(chatId: Long): ChatMeta? {
+        chatMetaCache[chatId]?.let { return it }
+        val chat = runCatching { send(TdApi.GetChat(chatId)) }.getOrNull() ?: return null
+        val title = chat.title.orEmpty()
+        chatTitles[chatId] = title
+        val isGroupOrChannel = chat.type is TdApi.ChatTypeSupergroup || chat.type is TdApi.ChatTypeBasicGroup
+        val isChannel = (chat.type as? TdApi.ChatTypeSupergroup)?.isChannel == true
+        return ChatMeta(chatId, title, isGroupOrChannel, isChannel).also {
+            chatMetaCache[chatId] = it
+        }
+    }
+
+    private suspend fun ensureChatsLoaded(chatList: TdApi.ChatList, targetCount: Int = 150) {
         repeat(4) {
             try {
                 send(TdApi.LoadChats(chatList, targetCount), FAMILY_CHATS)
@@ -431,33 +471,21 @@ class TdRepository(private val context: Context) {
         }
     }
 
-    suspend fun getAllChatSources(limit: Int = 150): List<app.tgreel.data.model.ChatSourceItem> {
+    suspend fun getAllChatSources(limit: Int = 200): List<app.tgreel.data.model.ChatSourceItem> {
         ensureChatsLoaded(TdApi.ChatListMain(), limit)
         return try {
             val chats = send(TdApi.GetChats(TdApi.ChatListMain(), limit), FAMILY_CHATS)
             val result = ArrayList<app.tgreel.data.model.ChatSourceItem>()
             for (chatId in chats.chatIds) {
-                val chat = runCatching { send(TdApi.GetChat(chatId)) }.getOrNull() ?: continue
-                val title = chat.title.orEmpty()
-                if (title.isBlank()) continue
-                chatTitles[chatId] = title
-                when (val t = chat.type) {
-                    is TdApi.ChatTypeSupergroup -> result.add(
-                        app.tgreel.data.model.ChatSourceItem(
-                            chatId = chatId,
-                            title = title,
-                            isChannel = t.isChannel
-                        )
+                val meta = getChatMeta(chatId) ?: continue
+                if (!meta.isGroupOrChannel || meta.title.isBlank()) continue
+                result.add(
+                    app.tgreel.data.model.ChatSourceItem(
+                        chatId = meta.chatId,
+                        title = meta.title,
+                        isChannel = meta.isChannel
                     )
-                    is TdApi.ChatTypeBasicGroup -> result.add(
-                        app.tgreel.data.model.ChatSourceItem(
-                            chatId = chatId,
-                            title = title,
-                            isChannel = false
-                        )
-                    )
-                    else -> Unit
-                }
+                )
             }
             result
         } catch (e: Exception) {
@@ -466,32 +494,51 @@ class TdRepository(private val context: Context) {
         }
     }
 
-    suspend fun getChatsForFolder(folderId: Int, limit: Int = 120): List<Long> {
+    suspend fun getChatsForFolder(
+        folderId: Int,
+        limit: Int = 200,
+        forceRefresh: Boolean = false
+    ): List<Long> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            folderChatsCache[folderId]?.let { (cachedAt, cachedIds) ->
+                if (cachedIds.isNotEmpty() && now - cachedAt < FOLDER_CACHE_TTL_MS) {
+                    return cachedIds
+                }
+            }
+        }
+
         val chatList = if (folderId == 0) {
             TdApi.ChatListMain()
         } else {
             TdApi.ChatListFolder(folderId)
         }
         ensureChatsLoaded(chatList, limit)
-        return runCatching {
+        return try {
             val chats = send(TdApi.GetChats(chatList, limit), FAMILY_CHATS)
-            chats.chatIds.filter { chatId ->
-                val chat = runCatching { send(TdApi.GetChat(chatId)) }.getOrNull() ?: return@filter false
-                chatTitles[chatId] = chat.title.orEmpty()
-                chat.type is TdApi.ChatTypeSupergroup || chat.type is TdApi.ChatTypeBasicGroup
+            val filtered = ArrayList<Long>()
+            for (chatId in chats.chatIds) {
+                val meta = getChatMeta(chatId) ?: continue
+                if (meta.isGroupOrChannel) {
+                    filtered.add(chatId)
+                }
             }
-        }.getOrElse {
-            Log.w(TAG, "getChatsForFolder($folderId) failed: ${it.message}")
-            emptyList()
+            if (filtered.isNotEmpty()) {
+                folderChatsCache[folderId] = now to filtered
+            }
+            filtered
+        } catch (e: Exception) {
+            Log.w(TAG, "getChatsForFolder($folderId) failed: ${e.message}")
+            folderChatsCache[folderId]?.second.orEmpty()
         }
     }
 
     suspend fun fetchMediaFromChat(
         chatId: Long,
         fromMessageId: Long = 0L,
-        limit: Int = 30
-    ): Pair<List<MediaItem>, Long> {
-        val found = runCatching {
+        limit: Int = 35
+    ): ChatFetchResult {
+        val found = try {
             send(
                 TdApi.SearchChatMessages(
                     chatId,
@@ -505,14 +552,14 @@ class TdRepository(private val context: Context) {
                 ),
                 FAMILY_HISTORY
             )
-        }.onFailure {
-            Log.w(TAG, "fetchMediaFromChat($chatId, from=$fromMessageId) failed: ${it.message}")
-        }.getOrNull()
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchMediaFromChat($chatId, from=$fromMessageId) failed: ${e.message}")
+            return ChatFetchResult(emptyList(), fromMessageId, succeeded = false)
+        }
 
-        val messages = found?.messages ?: return emptyList<MediaItem>() to fromMessageId
-        val nextCursor = found.nextFromMessageId
+        val messages = found.messages ?: return ChatFetchResult(emptyList(), found.nextFromMessageId, succeeded = true)
         val mapped = messages.mapNotNull { TdMessageMapper.mapMessage(it) }
-        return mapped to nextCursor
+        return ChatFetchResult(mapped, found.nextFromMessageId, succeeded = true)
     }
 
     /** Loads existing videos and photos directly from Telegram "Saved Messages". */
@@ -522,13 +569,22 @@ class TdRepository(private val context: Context) {
     ): Pair<List<MediaItem>, Long> {
         if (myUserId == 0L) loadMyUser()
         if (myUserId == 0L) return emptyList<MediaItem>() to 0L
-        return fetchMediaFromChat(myUserId, fromMessageId, limit)
+        val res = fetchMediaFromChat(myUserId, fromMessageId, limit)
+        return res.items to res.nextCursor
     }
 
     // ---- File Streaming & Prefix Preload ----
 
     suspend fun getFile(fileId: Int): TdApi.File? {
         return runCatching { send(TdApi.GetFile(fileId)) }.getOrNull()
+    }
+
+    fun getCachedThumbPath(fileId: Int): String? {
+        val path = thumbPathCache[fileId] ?: return null
+        return if (File(path).exists()) path else {
+            thumbPathCache.remove(fileId)
+            null
+        }
     }
 
     fun requestDownloadAsync(fileId: Int, priority: Int, offset: Long, limit: Long) {
@@ -565,8 +621,10 @@ class TdRepository(private val context: Context) {
     }
 
     suspend fun awaitThumbnailFile(fileId: Int, timeoutMs: Long = 8_000L): String? {
+        getCachedThumbPath(fileId)?.let { return it }
         val current = getFile(fileId)
         if (current?.local?.isDownloadingCompleted == true && current.local.path.isNotBlank()) {
+            thumbPathCache[fileId] = current.local.path
             return current.local.path
         }
         requestDownloadAsync(fileId, priority = 28, offset = 0L, limit = 0L)
@@ -576,7 +634,11 @@ class TdRepository(private val context: Context) {
                 updates.first { it.local.isDownloadingCompleted && it.local.path.isNotBlank() }
             }
         }.getOrNull() ?: getFile(fileId)
-        return file?.local?.path?.takeIf { it.isNotBlank() }
+        val path = file?.local?.path?.takeIf { it.isNotBlank() }
+        if (path != null) {
+            thumbPathCache[fileId] = path
+        }
+        return path
     }
 
     // ---- Saved Messages (Favorites) ----

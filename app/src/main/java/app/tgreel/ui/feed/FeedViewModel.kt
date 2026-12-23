@@ -60,8 +60,22 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     private val _loading = MutableStateFlow(false)
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
 
+    private val _loadingMore = MutableStateFlow(false)
+    val loadingMore: StateFlow<Boolean> = _loadingMore.asStateFlow()
+
+    private val _hasMore = MutableStateFlow(true)
+    val hasMore: StateFlow<Boolean> = _hasMore.asStateFlow()
+
     private val _isMuted = MutableStateFlow(false)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+
+    /** Bumped only when user switches folder or explicitly refreshes — never on tab return! */
+    private val _scrollToTopToken = MutableStateFlow(0)
+    val scrollToTopToken: StateFlow<Int> = _scrollToTopToken.asStateFlow()
+
+    /** Tracks the active feed postKey that has already decoded its first frame so prewarm waits. */
+    private val _firstFramePostKey = MutableStateFlow<String?>(null)
+    val firstFramePostKey: StateFlow<String?> = _firstFramePostKey.asStateFlow()
 
     private val _availableChats = MutableStateFlow<List<ChatSourceItem>>(emptyList())
     val availableChats: StateFlow<List<ChatSourceItem>> = _availableChats.asStateFlow()
@@ -95,7 +109,10 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    private var currentIndex = 0
+    /** Persisted index for tab switching / state preservation (zero jumps back to 0). */
+    var currentFeedIndex: Int = 0
+        private set
+
     private var startedTd = false
 
     init {
@@ -111,7 +128,6 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             td.authState.collect { state ->
                 if (state is AuthUiState.Ready && _rawPosts.value.isEmpty()) {
-                    // Use persisted cursors on startup so reopening continues into fresh unseen content
                     loadInitialFeed()
                     launch { td.optimizeStorage(settings.value.cacheLimitMb, forceClear = false) }
                 }
@@ -170,16 +186,21 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         if (_loading.value) return
         viewModelScope.launch {
             _loading.value = true
+            _firstFramePostKey.value = null
             runCatching {
-                val batch = repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = false)
-                val finalBatch = batch.ifEmpty {
-                    repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = true)
+                val first = repo.loadNextBatch(_activeFolderId.value, settings.value, emptySet(), resetCursors = false)
+                val batch = if (first.posts.isNotEmpty()) first else {
+                    repo.loadNextBatch(_activeFolderId.value, settings.value, emptySet(), resetCursors = true)
                 }
-                _rawPosts.value = finalBatch
-                currentIndex = 0
-                // Warm photo thumbnails immediately; video preload waits until first frame renders
-                if (finalBatch.firstOrNull()?.leadItem?.isVideoLike == false) {
-                    preloadScheduler.schedule(finalBatch, 0, settings.value.cellularAutoPlayMaxMb)
+                _rawPosts.value = batch.posts
+                _hasMore.value = batch.hasMore
+                currentFeedIndex = 0
+                if (batch.posts.firstOrNull()?.leadItem?.isVideoLike == false) {
+                    preloadScheduler.schedule(batch.posts, 0, settings.value.cellularAutoPlayMaxMb)
+                }
+                // Auto top-up if a folder only returned a few items so user doesn't stall immediately
+                if (batch.posts.size < 12 && batch.hasMore) {
+                    appendMoreInternal()
                 }
             }.onFailure {
                 _events.tryEmit(FeedEvent.Toast("拉取失败：${it.message ?: "请检查网络/Clash"}"))
@@ -192,12 +213,18 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         if (_loading.value) return
         viewModelScope.launch {
             _loading.value = true
+            _firstFramePostKey.value = null
             runCatching {
-                val batch = repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = true)
-                _rawPosts.value = batch
-                currentIndex = 0
-                if (batch.firstOrNull()?.leadItem?.isVideoLike == false) {
-                    preloadScheduler.schedule(batch, 0, settings.value.cellularAutoPlayMaxMb)
+                val res = repo.loadNextBatch(_activeFolderId.value, settings.value, emptySet(), resetCursors = true)
+                _rawPosts.value = res.posts
+                _hasMore.value = res.hasMore
+                currentFeedIndex = 0
+                _scrollToTopToken.update { it + 1 }
+                if (res.posts.firstOrNull()?.leadItem?.isVideoLike == false) {
+                    preloadScheduler.schedule(res.posts, 0, settings.value.cellularAutoPlayMaxMb)
+                }
+                if (res.posts.size < 12 && res.hasMore) {
+                    appendMoreInternal()
                 }
             }.onFailure {
                 _events.tryEmit(FeedEvent.Toast("拉取失败：${it.message ?: "请检查网络/Clash"}"))
@@ -206,40 +233,72 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Called by VideoSurface once active video decodes its first frame — avoids fighting weak networks. */
+    /** Called by VideoSurface once active video decodes its first frame — starts preload + warm player #2. */
     fun onActiveFirstFrame(postKey: String) {
+        _firstFramePostKey.value = postKey
         val list = _rawPosts.value
         val idx = list.indexOfFirst { it.postKey == postKey }
         if (idx >= 0) {
             preloadScheduler.schedule(list, idx, settings.value.cellularAutoPlayMaxMb)
+            // Warm adjacent next video on player #2 (paused & muted) on Wi-Fi or below cellular cap
+            val nextVideo = list.drop(idx + 1).take(3).firstOrNull { it.leadItem.isVideoLike }
+            if (nextVideo != null) {
+                val onWifi = preloadScheduler.isUnmeteredNetwork()
+                val maxBytes = settings.value.cellularAutoPlayMaxMb.toLong() * 1024L * 1024L
+                if (onWifi || nextVideo.leadItem.fileSizeBytes <= maxBytes) {
+                    playerPool.prewarm(
+                        key = nextVideo.leadItem.messageKey,
+                        fileId = nextVideo.leadItem.fileId,
+                        fileSizeBytes = nextVideo.leadItem.fileSizeBytes,
+                        activeKey = list[idx].leadItem.messageKey
+                    )
+                }
+            }
         }
     }
 
-    fun loadMoreIfNeeded(index: Int) {
-        currentIndex = index
+    fun onPageSettled(index: Int, isFeedVisible: Boolean) {
+        if (!isFeedVisible) return
+        currentFeedIndex = index
         val list = _rawPosts.value
         if (list.isNotEmpty() && index in list.indices) {
             val post = list[index]
             viewModelScope.launch { repo.markSeen(post) }
-            // Photos don't fight video streaming, so preload right away
             if (!post.leadItem.isVideoLike) {
+                _firstFramePostKey.value = post.postKey
                 preloadScheduler.schedule(list, index, settings.value.cellularAutoPlayMaxMb)
             }
         }
-        if (!_loading.value && index >= list.size - 5) {
-            viewModelScope.launch {
-                _loading.value = true
-                runCatching {
-                    val more = repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = false)
-                    val existingKeys = _rawPosts.value.map { it.postKey }.toSet()
-                    val fresh = more.filter { it.postKey !in existingKeys }
-                    if (fresh.isNotEmpty()) {
-                        _rawPosts.update { it + fresh }
-                    }
+        if (!_loading.value && !_loadingMore.value && _hasMore.value && index >= list.size - 6) {
+            viewModelScope.launch { appendMoreInternal() }
+        }
+    }
+
+    fun retryLoadMore() {
+        if (_loading.value || _loadingMore.value) return
+        viewModelScope.launch { appendMoreInternal() }
+    }
+
+    private suspend fun appendMoreInternal() {
+        if (_loadingMore.value) return
+        _loadingMore.value = true
+        runCatching {
+            val existingKeys = _rawPosts.value.map { it.postKey }.toSet()
+            val res = repo.loadNextBatch(
+                folderId = _activeFolderId.value,
+                settings = settings.value,
+                existingPostKeys = existingKeys,
+                resetCursors = false
+            )
+            _hasMore.value = res.hasMore
+            if (res.posts.isNotEmpty()) {
+                val fresh = res.posts.filter { it.postKey !in existingKeys }
+                if (fresh.isNotEmpty()) {
+                    _rawPosts.update { it + fresh }
                 }
-                _loading.value = false
             }
         }
+        _loadingMore.value = false
     }
 
     // ---- Saved Messages (existing TG media + link bookmarks) ----
@@ -367,7 +426,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.undoDislike(post)
             _rawPosts.update { list ->
-                val insertAt = currentIndex.coerceIn(0, list.size)
+                val insertAt = currentFeedIndex.coerceIn(0, list.size)
                 list.toMutableList().apply { add(insertAt, post) }
             }
         }
@@ -458,6 +517,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
             _rawPosts.value = emptyList()
             _savedPosts.value = emptyList()
             _availableChats.value = emptyList()
+            currentFeedIndex = 0
         }
     }
 

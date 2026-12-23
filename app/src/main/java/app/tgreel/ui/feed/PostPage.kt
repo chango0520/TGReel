@@ -61,12 +61,14 @@ import app.tgreel.ui.theme.ReelColors
 /**
  * Single full-screen post page.
  * Handles both single media and TG albums (mediaAlbumId) via an inner HorizontalPager.
+ * No `userScrollEnabled` lock needed — PhotoSlide selectively consumes gestures only when zooming/panning!
  */
 @kotlin.OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun PostPage(
     post: FeedPost,
     isActive: Boolean,
+    isScreenVisible: Boolean,
     isLandscape: Boolean,
     isMuted: Boolean,
     playerPool: PlayerPool,
@@ -80,17 +82,11 @@ fun PostPage(
     onToggleMute: () -> Unit,
     onToggleLandscape: () -> Unit,
     onOpenOriginal: () -> Unit,
-    onFirstFrameRendered: () -> Unit = {},
-    onZoomChanged: (Boolean) -> Unit
+    onFirstFrameRendered: () -> Unit = {}
 ) {
     val albumPagerState = rememberPagerState(pageCount = { post.items.size })
-    var innerZoomed by remember(post.postKey) { mutableStateOf(false) }
     var captionExpanded by remember(post.postKey) { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
-
-    LaunchedEffect(innerZoomed) {
-        onZoomChanged(innerZoomed)
-    }
 
     Box(
         modifier = Modifier
@@ -102,33 +98,32 @@ fun PostPage(
             MediaSlideContent(
                 item = item,
                 isActive = isActive,
+                isScreenVisible = isScreenVisible,
                 isMuted = isMuted,
                 playerPool = playerPool,
                 td = td,
                 loadInitialPosition = loadInitialPosition,
                 onSavePosition = onSavePosition,
                 onDoubleTapLike = onForceLike,
-                onFirstFrameRendered = onFirstFrameRendered,
-                onZoomChanged = { innerZoomed = it }
+                onFirstFrameRendered = onFirstFrameRendered
             )
         } else {
             HorizontalPager(
                 state = albumPagerState,
-                userScrollEnabled = !innerZoomed,
                 modifier = Modifier.fillMaxSize()
             ) { pageIndex ->
                 val item = post.items[pageIndex]
                 MediaSlideContent(
                     item = item,
-                    isActive = isActive && albumPagerState.currentPage == pageIndex,
+                    isActive = isActive && albumPagerState.settledPage == pageIndex,
+                    isScreenVisible = isScreenVisible,
                     isMuted = isMuted,
                     playerPool = playerPool,
                     td = td,
                     loadInitialPosition = loadInitialPosition,
                     onSavePosition = onSavePosition,
                     onDoubleTapLike = onForceLike,
-                    onFirstFrameRendered = onFirstFrameRendered,
-                    onZoomChanged = { innerZoomed = it }
+                    onFirstFrameRendered = onFirstFrameRendered
                 )
             }
 
@@ -284,14 +279,14 @@ fun PostPage(
 private fun MediaSlideContent(
     item: app.tgreel.data.model.MediaItem,
     isActive: Boolean,
+    isScreenVisible: Boolean,
     isMuted: Boolean,
     playerPool: PlayerPool,
     td: TdRepository,
     loadInitialPosition: suspend (app.tgreel.data.model.MediaItem) -> Long,
     onSavePosition: (app.tgreel.data.model.MediaItem, Long) -> Unit,
     onDoubleTapLike: () -> Unit,
-    onFirstFrameRendered: () -> Unit,
-    onZoomChanged: (Boolean) -> Unit
+    onFirstFrameRendered: () -> Unit
 ) {
     if (item.isVideoLike) {
         var initialPos by remember(item.messageKey) { mutableLongStateOf(0L) }
@@ -303,6 +298,7 @@ private fun MediaSlideContent(
         VideoSurface(
             item = item,
             isActive = isActive,
+            isScreenVisible = isScreenVisible,
             isMuted = isMuted,
             playerPool = playerPool,
             td = td,
@@ -314,8 +310,8 @@ private fun MediaSlideContent(
     } else {
         PhotoSlide(
             item = item,
+            isActive = isActive && isScreenVisible,
             td = td,
-            onZoomChanged = onZoomChanged,
             onDoubleTapLike = onDoubleTapLike
         )
     }
