@@ -40,6 +40,12 @@ class TdRepository(private val context: Context) {
     private val _authState = MutableStateFlow<AuthUiState>(AuthUiState.Loading)
     val authState: StateFlow<AuthUiState> = _authState.asStateFlow()
 
+    private val _authSubmitting = MutableStateFlow(false)
+    val authSubmitting: StateFlow<Boolean> = _authSubmitting.asStateFlow()
+
+    private val _proxyHint = MutableStateFlow<String?>(null)
+    val proxyHint: StateFlow<String?> = _proxyHint.asStateFlow()
+
     private val _folders = MutableStateFlow<List<ChatFolderItem>>(listOf(ChatFolderItem(0, "全部")))
     val folders: StateFlow<List<ChatFolderItem>> = _folders.asStateFlow()
 
@@ -60,6 +66,9 @@ class TdRepository(private val context: Context) {
         private const val FAMILY_HISTORY = "history"
         private const val FAMILY_CHATS = "chats"
         private const val TD_TIMEOUT_MS = 12_000L
+        private const val AUTH_TIMEOUT_MS = 60_000L
+        private const val LOCAL_PROBE_TIMEOUT_MS = 250
+        private val LOCAL_PROXY_PROBE_PORTS = listOf(7890, 7897, 10808, 10809)
 
         @Volatile
         private var nativeLoaded = false
@@ -68,6 +77,25 @@ class TdRepository(private val context: Context) {
             if (!nativeLoaded) {
                 System.loadLibrary("tdjni")
                 nativeLoaded = true
+            }
+        }
+
+        private fun friendlyAuthError(e: Throwable, fallback: String, connLabel: String): String {
+            val raw = e.message.orEmpty()
+            val lower = raw.lowercase()
+            return when {
+                e is TimeoutCancellationException ->
+                    "验证超时（当前状态：$connLabel）。请检查 Clash 节点/代理模式后重试"
+                lower.contains("phone_code_invalid") -> "验证码错误，请重新核对"
+                lower.contains("phone_code_expired") -> "验证码已过期，请点击「重新发送」"
+                lower.contains("phone_number_invalid") -> "手机号格式不正确（需带区号，如 +86…）"
+                lower.contains("password_hash_invalid") -> "两步验证密码错误"
+                lower.contains("flood_wait") -> {
+                    val sec = raw.substringAfter("FLOOD_WAIT_").trim().toIntOrNull()
+                    if (sec != null) "操作太频繁，请 ${sec} 秒后再试" else "操作太频繁，请稍后再试"
+                }
+                raw.isNotBlank() -> raw
+                else -> fallback
             }
         }
     }
@@ -87,6 +115,8 @@ class TdRepository(private val context: Context) {
         currentApiId = apiId
         currentApiHash = apiHash.trim()
         initJobLaunched = true
+        _authSubmitting.value = false
+        _proxyHint.value = null
         _authState.value = AuthUiState.Loading
 
         ensureNativeLoaded()
@@ -105,19 +135,51 @@ class TdRepository(private val context: Context) {
         scope.launch {
             newClient.errors.collect { err ->
                 Log.e(TAG, "TDLib init error", err)
+                _authSubmitting.value = false
                 _authState.value = AuthUiState.NeedsApiCredentials(err.message ?: "初始化失败")
             }
         }
         newClient.init()
 
-        // Apply custom proxy only if explicitly enabled; otherwise default system/Clash TUN works directly.
-        if (initialProxy.mode != ProxyMode.NONE) {
-            scope.launch {
+        scope.launch {
+            runCatching {
+                newClient.awaitInit()
+                // Avoid hangs caused by broken/blackholed IPv6 routes under Android VPN/Clash
                 runCatching {
-                    newClient.awaitInit()
+                    newClient.send(TdApi.SetOption("prefer_ipv6", TdApi.OptionValueBoolean(false)))
+                }
+                if (initialProxy.mode != ProxyMode.NONE) {
                     applyProxy(initialProxy)
+                } else {
+                    probeAndApplyLocalProxy()
                 }
             }
+        }
+    }
+
+    /**
+     * TDLib ignores Android's system HTTP proxy. When no explicit proxy is set,
+     * briefly probe common local Clash/v2rayNG ports and auto-attach if listening.
+     */
+    suspend fun probeAndApplyLocalProxy(): ProxyConfig? {
+        val detectedPort = LOCAL_PROXY_PROBE_PORTS.firstOrNull { port ->
+            runCatching {
+                java.net.Socket().use { s ->
+                    s.connect(java.net.InetSocketAddress("127.0.0.1", port), LOCAL_PROBE_TIMEOUT_MS)
+                }
+                true
+            }.getOrDefault(false)
+        }
+        return if (detectedPort != null) {
+            val cfg = ProxyConfig(mode = ProxyMode.SOCKS5, host = "127.0.0.1", port = detectedPort)
+            applyProxy(cfg).onSuccess {
+                _proxyHint.value = "已自动检测到本机代理 127.0.0.1:$detectedPort"
+                Log.i(TAG, "Auto-detected local proxy 127.0.0.1:$detectedPort")
+            }
+            cfg
+        } else {
+            _proxyHint.value = "未检测到本机代理端口，当前走直连 / 系统 VPN（TUN）"
+            null
         }
     }
 
@@ -126,20 +188,25 @@ class TdRepository(private val context: Context) {
             is TdApi.UpdateAuthorizationState -> {
                 when (val s = update.authorizationState) {
                     is TdApi.AuthorizationStateWaitPhoneNumber -> {
+                        _authSubmitting.value = false
                         _authState.value = AuthUiState.NeedsPhone()
                     }
                     is TdApi.AuthorizationStateWaitCode -> {
+                        _authSubmitting.value = false
                         val phone = s.codeInfo?.phoneNumber.orEmpty()
                         _authState.value = AuthUiState.NeedsCode(phone)
                     }
                     is TdApi.AuthorizationStateWaitPassword -> {
+                        _authSubmitting.value = false
                         _authState.value = AuthUiState.NeedsPassword(s.passwordHint.orEmpty())
                     }
                     is TdApi.AuthorizationStateReady -> {
+                        _authSubmitting.value = false
                         _authState.value = AuthUiState.Ready
                         scope.launch { loadMyUser() }
                     }
                     is TdApi.AuthorizationStateClosed -> {
+                        _authSubmitting.value = false
                         if (currentApiId > 0 && currentApiHash.isNotBlank()) {
                             initJobLaunched = false
                         }
@@ -198,13 +265,17 @@ class TdRepository(private val context: Context) {
             ?.filter { it.id == fileId }
     }
 
-    suspend fun <T : TdApi.Object> send(fn: TdApi.Function<T>, family: String? = null): T {
+    suspend fun <T : TdApi.Object> send(
+        fn: TdApi.Function<T>,
+        family: String? = null,
+        timeoutMs: Long = TD_TIMEOUT_MS
+    ): T {
         val c = client ?: throw IllegalStateException("TDLib 尚未初始化")
         if (family != null && !floodGate.canSend(family)) {
             throw TdException(429, "触发限流退避，稍后再试")
         }
         return try {
-            val result = withTimeout(TD_TIMEOUT_MS) { c.send(fn) }
+            val result = withTimeout(timeoutMs) { c.send(fn) }
             if (family != null) floodGate.reportSuccess(family)
             result
         } catch (e: TimeoutCancellationException) {
@@ -223,28 +294,86 @@ class TdRepository(private val context: Context) {
     // ---- Auth ----
 
     suspend fun submitPhone(phone: String) {
+        if (_authSubmitting.value) return
+        _authSubmitting.value = true
         try {
-            send(TdApi.SetAuthenticationPhoneNumber(phone.trim(), null))
+            send(
+                TdApi.SetAuthenticationPhoneNumber(phone.trim(), null),
+                timeoutMs = AUTH_TIMEOUT_MS
+            )
         } catch (e: Exception) {
-            _authState.value = AuthUiState.NeedsPhone(e.message ?: "发送验证码失败")
+            val msg = e.message.orEmpty()
+            if (msg.contains("another authorization", ignoreCase = true)) {
+                return
+            }
+            if (_authState.value is AuthUiState.NeedsPhone) {
+                _authState.value = AuthUiState.NeedsPhone(
+                    friendlyAuthError(e, "发送验证码失败", _connectionLabel.value)
+                )
+            }
+        } finally {
+            _authSubmitting.value = false
         }
     }
 
     suspend fun submitCode(code: String) {
+        if (_authSubmitting.value) return
         val currentPhone = (_authState.value as? AuthUiState.NeedsCode)?.phone.orEmpty()
+        _authSubmitting.value = true
         try {
-            send(TdApi.CheckAuthenticationCode(code.trim()))
+            send(
+                TdApi.CheckAuthenticationCode(code.trim()),
+                timeoutMs = AUTH_TIMEOUT_MS
+            )
         } catch (e: Exception) {
-            _authState.value = AuthUiState.NeedsCode(currentPhone, e.message ?: "验证码错误")
+            // Do not overwrite if TDLib already transitioned to NeedsPassword or Ready.
+            if (_authState.value is AuthUiState.NeedsCode) {
+                _authState.value = AuthUiState.NeedsCode(
+                    currentPhone,
+                    friendlyAuthError(e, "验证码校验失败", _connectionLabel.value)
+                )
+            }
+        } finally {
+            _authSubmitting.value = false
+        }
+    }
+
+    suspend fun resendCode() {
+        if (_authSubmitting.value) return
+        val currentPhone = (_authState.value as? AuthUiState.NeedsCode)?.phone.orEmpty()
+        _authSubmitting.value = true
+        try {
+            send(TdApi.ResendAuthenticationCode(null), timeoutMs = AUTH_TIMEOUT_MS)
+        } catch (e: Exception) {
+            if (_authState.value is AuthUiState.NeedsCode) {
+                _authState.value = AuthUiState.NeedsCode(
+                    currentPhone,
+                    friendlyAuthError(e, "重新发送失败", _connectionLabel.value)
+                )
+            }
+        } finally {
+            _authSubmitting.value = false
         }
     }
 
     suspend fun submitPassword(password: String) {
+        if (_authSubmitting.value) return
         val hint = (_authState.value as? AuthUiState.NeedsPassword)?.hint.orEmpty()
+        _authSubmitting.value = true
         try {
-            send(TdApi.CheckAuthenticationPassword(password))
+            send(
+                TdApi.CheckAuthenticationPassword(password),
+                timeoutMs = AUTH_TIMEOUT_MS
+            )
         } catch (e: Exception) {
-            _authState.value = AuthUiState.NeedsPassword(hint, e.message ?: "密码错误")
+            if (_authState.value is AuthUiState.NeedsPassword) {
+                _authState.value = AuthUiState.NeedsPassword(
+                    hint,
+                    friendlyAuthError(e, "两步验证失败", _connectionLabel.value)
+                )
+            }
+        } finally {
+            _authSubmitting.value = false
         }
     }
 
@@ -261,6 +390,7 @@ class TdRepository(private val context: Context) {
         val c = client ?: return@runCatching
         if (config.mode == ProxyMode.NONE) {
             c.send(TdApi.DisableProxy())
+            _proxyHint.value = "当前直连 / 系统 VPN（TUN）"
             return@runCatching
         }
         val type = when (config.mode) {
@@ -282,6 +412,7 @@ class TdRepository(private val context: Context) {
                 "TGReel"
             )
         )
+        _proxyHint.value = "当前代理 ${config.mode.name} ${config.host.trim()}:${config.port}"
     }
 
     // ---- Chats & Media Fetching ----

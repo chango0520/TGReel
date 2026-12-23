@@ -39,6 +39,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     val preloadScheduler = app.preloadScheduler
 
     val authState: StateFlow<AuthUiState> = td.authState
+    val authSubmitting: StateFlow<Boolean> = td.authSubmitting
+    val proxyHint: StateFlow<String?> = td.proxyHint
     val folders: StateFlow<List<ChatFolderItem>> = td.folders
     val connectionLabel: StateFlow<String> = td.connectionLabel
     val savedItems: StateFlow<List<SavedItemEntity>> = repo.savedItems
@@ -107,9 +109,34 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun submitPhone(phone: String) = viewModelScope.launch { td.submitPhone(phone) }
-    fun submitCode(code: String) = viewModelScope.launch { td.submitCode(code) }
-    fun submitPassword(password: String) = viewModelScope.launch { td.submitPassword(password) }
+    fun submitPhone(phone: String) {
+        if (td.authSubmitting.value) return
+        viewModelScope.launch { td.submitPhone(phone) }
+    }
+
+    fun submitCode(code: String) {
+        if (td.authSubmitting.value) return
+        viewModelScope.launch { td.submitCode(code) }
+    }
+
+    fun resendCode() {
+        if (td.authSubmitting.value) return
+        viewModelScope.launch { td.resendCode() }
+    }
+
+    fun submitPassword(password: String) {
+        if (td.authSubmitting.value) return
+        viewModelScope.launch { td.submitPassword(password) }
+    }
+
+    fun probeLocalProxy() {
+        viewModelScope.launch {
+            val detected = td.probeAndApplyLocalProxy()
+            if (detected != null) {
+                prefs.saveProxy(detected)
+            }
+        }
+    }
 
     // ---- Feed loading ----
     fun selectFolder(folderId: Int) {

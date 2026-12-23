@@ -97,12 +97,23 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (authState !is AuthUiState.Ready) {
+                    val isSubmitting by vm.authSubmitting.collectAsState()
+                    val connectionLabel by vm.connectionLabel.collectAsState()
+                    val proxyHint by vm.proxyHint.collectAsState()
+                    val settings by vm.settings.collectAsState()
                     AuthScreen(
                         state = authState,
+                        isSubmitting = isSubmitting,
+                        connectionLabel = connectionLabel,
+                        proxyHint = proxyHint,
+                        currentProxy = settings.proxy,
                         onSaveApi = vm::saveApiCredentials,
                         onSubmitPhone = vm::submitPhone,
                         onSubmitCode = vm::submitCode,
-                        onSubmitPassword = vm::submitPassword
+                        onResendCode = vm::resendCode,
+                        onSubmitPassword = vm::submitPassword,
+                        onApplyProxy = vm::saveProxy,
+                        onProbeProxy = vm::probeLocalProxy
                     )
                 } else {
                     Scaffold(
