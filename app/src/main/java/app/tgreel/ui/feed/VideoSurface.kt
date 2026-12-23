@@ -3,7 +3,6 @@ package app.tgreel.ui.feed
 import android.graphics.BitmapFactory
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -19,7 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -40,10 +38,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -67,7 +65,7 @@ import kotlinx.coroutines.launch
  *  - Uses PlayerView's default SurfaceView (hardware overlay composition — no TextureView GPU copy).
  *  - Pure black backdrop (no real-time blur).
  *  - Instant minithumbnail cover hidden on first rendered frame.
- *  - Douyin gestures: single tap = pause/play, double tap = like + heart burst,
+ *  - Gestures: single tap = pause/play, double tap = quiet like (haptic tick),
  *    long press left/right edge (25%) = 2.0x speed.
  */
 @OptIn(UnstableApi::class)
@@ -82,7 +80,7 @@ fun VideoSurface(
     onDoubleTapLike: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val poolKey = item.messageKey
 
@@ -90,8 +88,6 @@ fun VideoSurface(
     var firstFrameRendered by remember(poolKey) { mutableStateOf(false) }
     var isPaused by remember(poolKey) { mutableStateOf(false) }
     var isFastForward by remember(poolKey) { mutableStateOf(false) }
-    var showHeart by remember { mutableStateOf(false) }
-    val heartScale = remember { Animatable(0f) }
 
     val miniCover = remember(item.messageKey, item.miniThumbBytes) {
         item.miniThumbBytes?.let { bytes ->
@@ -160,15 +156,8 @@ fun VideoSurface(
                         }
                     },
                     onDoubleTap = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onDoubleTapLike()
-                        showHeart = true
-                        scope.launch {
-                            heartScale.snapTo(0.4f)
-                            heartScale.animateTo(1.15f, tween(180))
-                            heartScale.animateTo(1.0f, tween(100))
-                            delay(280)
-                            showHeart = false
-                        }
                     },
                     onPress = { offset ->
                         val edgeWidth = size.width * 0.25f
@@ -234,23 +223,6 @@ fun VideoSurface(
                 contentDescription = "已暂停",
                 tint = Color.White.copy(alpha = 0.72f),
                 modifier = Modifier.size(72.dp)
-            )
-        }
-
-        // Double-tap heart burst
-        if (showHeart) {
-            Icon(
-                imageVector = Icons.Filled.Favorite,
-                contentDescription = null,
-                tint = ReelColors.LikeRed,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(96.dp)
-                    .graphicsLayer {
-                        scaleX = heartScale.value
-                        scaleY = heartScale.value
-                        alpha = 0.92f
-                    }
             )
         }
 
