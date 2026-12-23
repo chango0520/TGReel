@@ -246,17 +246,18 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Called once active video has >= 4s buffered ahead so prewarm never steals active bandwidth. */
+    /** Called once active video starts smoothly (1.2s after first frame or >=2s buffer). */
     fun onActiveReadyToPreload(postKey: String) {
         val list = _rawPosts.value
         val idx = list.indexOfFirst { it.postKey == postKey }
         if (idx >= 0) {
-            preloadScheduler.schedule(list, idx, settings.value.cellularAutoPlayMaxMb)
-            val nextVideo = list.drop(idx + 1).take(3).firstOrNull { it.leadItem.isVideoLike }
-            if (nextVideo != null) {
+            val nextVideo = list.drop(idx + 1).take(4).firstOrNull { it.leadItem.isVideoLike }
+            var prewarmedFileId = -1
+            if (nextVideo != null && nextVideo.leadItem.fileId > 0) {
                 val onWifi = preloadScheduler.isUnmeteredNetwork()
                 val maxBytes = settings.value.cellularAutoPlayMaxMb.toLong() * 1024L * 1024L
                 if (onWifi || nextVideo.leadItem.fileSizeBytes <= maxBytes) {
+                    prewarmedFileId = nextVideo.leadItem.fileId
                     playerPool.prewarm(
                         key = nextVideo.leadItem.messageKey,
                         fileId = nextVideo.leadItem.fileId,
@@ -265,6 +266,12 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+            preloadScheduler.schedule(
+                posts = list,
+                currentIndex = idx,
+                cellularMaxMb = settings.value.cellularAutoPlayMaxMb,
+                prewarmedFileId = prewarmedFileId
+            )
         }
     }
 

@@ -151,18 +151,21 @@ fun VideoSurface(
         }
     }
 
-    // Gate preload/prewarm behind a real >=4s buffer cushion so slow proxies prioritize the current video
+    // Trigger next-video prewarm once active video is playing smoothly (>=2s buffered,
+    // loading finished, OR 1.2s elapsed after first frame) so short/1080p clips always preload ahead!
     LaunchedEffect(player, isActive, isScreenVisible, firstFrameRendered) {
         val p = player ?: return@LaunchedEffect
-        if (!isActive || !isScreenVisible || preloadTriggered) return@LaunchedEffect
+        if (!isActive || !isScreenVisible || preloadTriggered || !firstFrameRendered) return@LaunchedEffect
+        val startMs = System.currentTimeMillis()
         while (!preloadTriggered) {
             val aheadMs = (p.bufferedPosition - p.currentPosition).coerceAtLeast(0L)
-            if (firstFrameRendered && (aheadMs >= 4_000L || !p.isLoading)) {
+            val elapsedMs = System.currentTimeMillis() - startMs
+            if (aheadMs >= 2_000L || !p.isLoading || elapsedMs >= 1_200L) {
                 preloadTriggered = true
                 onReadyToPreload()
                 break
             }
-            delay(350)
+            delay(250)
         }
     }
 
@@ -175,7 +178,7 @@ fun VideoSurface(
             onDispose { }
         } else {
             val exo = playerPool.acquire(poolKey)
-            val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes, TdLibDataSource.PRIORITY_PLAY)
+            val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes)
             errorMessage = null
             isBuffering = exo.playbackState == Player.STATE_BUFFERING
 

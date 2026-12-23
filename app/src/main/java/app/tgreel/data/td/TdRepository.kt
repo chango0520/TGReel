@@ -590,6 +590,8 @@ class TdRepository(private val context: Context) {
     @Volatile
     private var activeStreamFileId: Int = -1
 
+    fun isActiveStreamFile(fileId: Int): Boolean = fileId > 0 && fileId == activeStreamFileId
+
     fun setActiveStreamFile(fileId: Int) {
         val prev = activeStreamFileId
         activeStreamFileId = fileId

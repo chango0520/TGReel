@@ -77,7 +77,7 @@ class PlayerPool(
     @Synchronized
     fun prewarm(key: String, fileId: Int, fileSizeBytes: Long, activeKey: String?) {
         if (key == activeKey || fileId <= 0) return
-        val uri = TdLibDataSource.buildUri(fileId, fileSizeBytes, TdLibDataSource.PRIORITY_PREWARM)
+        val uri = TdLibDataSource.buildUri(fileId, fileSizeBytes)
         val existing = busy[key]
         if (existing != null && existing.currentMediaItem?.localConfiguration?.uri?.lastPathSegment == fileId.toString()) {
             return

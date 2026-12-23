@@ -36,7 +36,6 @@ class TdLibDataSource(
 
     private var uri: Uri? = null
     private var fileId: Int = -1
-    private var requestPriority: Int = PRIORITY_PLAY
     private var fileSize: Long = C.LENGTH_UNSET.toLong()
     private var readPosition: Long = 0L
     private var bytesRemaining: Long = 0L
@@ -57,7 +56,6 @@ class TdLibDataSource(
         fileId = dataSpec.uri.lastPathSegment?.toIntOrNull()
             ?: throw IOException("Invalid TDLib URI: ${dataSpec.uri}")
         val hintedSize = dataSpec.uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
-        requestPriority = dataSpec.uri.getQueryParameter("p")?.toIntOrNull() ?: PRIORITY_PLAY
         readPosition = dataSpec.position
         resetWindowCache()
 
@@ -76,11 +74,11 @@ class TdLibDataSource(
             throw IOException("Seek position $readPosition exceeds file size $fileSize")
         }
 
+        val priority = currentPriority()
         updateWindowCache(file)
         if (cachedAvailableFrom(readPosition) <= 0L) {
-            val reqLimit = computeRequestLimit(readPosition)
-            // Kick off continuous/large window immediately so TCP pipe fills while ExoPlayer initializes
-            td.requestDownloadAsync(fileId, requestPriority, readPosition, reqLimit)
+            val reqLimit = computeRequestLimit(readPosition, priority)
+            td.requestDownloadAsync(fileId, priority, readPosition, reqLimit)
             file = runBlocking {
                 val updates = td.fileUpdates(fileId)
                 if (updates != null) {
@@ -88,13 +86,12 @@ class TdLibDataSource(
                         updates.first { f -> closed || availableFrom(f, readPosition) > 0L }
                     } ?: td.getFile(fileId)
                 } else {
-                    td.downloadFileChunkSync(fileId, requestPriority, readPosition, min(INITIAL_SYNC_CHUNK, reqLimitIfPositive(reqLimit)))
+                    td.downloadFileChunkSync(fileId, priority, readPosition, min(INITIAL_SYNC_CHUNK, reqLimitIfPositive(reqLimit)))
                 }
             } ?: file
             updateWindowCache(file)
-        } else if (requestPriority >= PRIORITY_PLAY && !cachedCompleted && !isTailProbe(readPosition)) {
-            // Already have a prewarmed head — silently extend into continuous stream so playback never hits a cliff!
-            td.requestDownloadAsync(fileId, requestPriority, readPosition, 0L)
+        } else if (priority >= PRIORITY_PLAY && !cachedCompleted && !isTailProbe(readPosition)) {
+            td.requestDownloadAsync(fileId, priority, readPosition, 0L)
         }
 
         if (file.local?.path?.isNotBlank() == true) {
@@ -145,15 +142,18 @@ class TdLibDataSource(
 
     private fun awaitMoreBytes(targetPos: Long): Long {
         var attempts = 0
-        var requestedOnce = false
+        var lastRequestedPriority = -1
         while (true) {
             if (closed || Thread.currentThread().isInterrupted) {
                 throw IOException("Read interrupted")
             }
 
-            if (!requestedOnce || attempts % 3 == 0) {
-                td.requestDownloadAsync(fileId, requestPriority, targetPos, computeRequestLimit(targetPos))
-                requestedOnce = true
+            // Dynamically re-check priority: if this prewarmed video was promoted to active,
+            // immediately boost TDLib to PRIORITY_PLAY + continuous stream (limit = 0)!
+            val priority = currentPriority()
+            if (priority != lastRequestedPriority || attempts % 3 == 0) {
+                td.requestDownloadAsync(fileId, priority, targetPos, computeRequestLimit(targetPos, priority))
+                lastRequestedPriority = priority
             }
 
             val updatedFile = runBlocking {
@@ -165,8 +165,8 @@ class TdLibDataSource(
                         }
                     } ?: td.getFile(fileId)
                 } else {
-                    val lim = reqLimitIfPositive(computeRequestLimit(targetPos))
-                    td.downloadFileChunkSync(fileId, requestPriority, targetPos, min(INITIAL_SYNC_CHUNK, lim))
+                    val lim = reqLimitIfPositive(computeRequestLimit(targetPos, priority))
+                    td.downloadFileChunkSync(fileId, priority, targetPos, min(INITIAL_SYNC_CHUNK, lim))
                 }
             }
 
@@ -187,14 +187,16 @@ class TdLibDataSource(
         }
     }
 
+    private fun currentPriority(): Int =
+        if (td.isActiveStreamFile(fileId)) PRIORITY_PLAY else PRIORITY_PREWARM
+
     private fun isTailProbe(pos: Long): Boolean = (fileSize - pos) <= TAIL_PROBE_BYTES && pos > 0L
 
-    private fun computeRequestLimit(pos: Long): Long {
+    private fun computeRequestLimit(pos: Long, priority: Int): Long {
         val remaining = (fileSize - pos).coerceAtLeast(1L)
         return when {
             isTailProbe(pos) -> remaining
-            requestPriority < PRIORITY_PLAY -> min(PREWARM_LIMIT_BYTES, remaining)
-            // Continuous stream (0 = full remaining file) eliminates serial stop-and-wait RTT penalties!
+            priority < PRIORITY_PLAY -> min(PREWARM_LIMIT_BYTES, remaining)
             else -> 0L
         }
     }
@@ -276,21 +278,20 @@ class TdLibDataSource(
     companion object {
         const val SCHEME = "tdlib"
         const val PRIORITY_PLAY = 32
-        const val PRIORITY_PREWARM = 16
+        const val PRIORITY_PREWARM = 20
         private const val TAIL_PROBE_BYTES = 1024L * 1024L
-        private const val PREWARM_LIMIT_BYTES = 3L * 1024L * 1024L
+        private const val PREWARM_LIMIT_BYTES = 4L * 1024L * 1024L
         private const val INITIAL_SYNC_CHUNK = 512L * 1024L
         private const val OPEN_WAIT_MS = 2_500L
         private const val WAIT_UPDATE_TIMEOUT_MS = 1_500L
         private const val MAX_WAIT_RETRIES = 16
 
-        fun buildUri(fileId: Int, expectedSizeBytes: Long, priority: Int = PRIORITY_PLAY): Uri {
+        fun buildUri(fileId: Int, expectedSizeBytes: Long): Uri {
             return Uri.Builder()
                 .scheme(SCHEME)
                 .authority("file")
                 .appendPath(fileId.toString())
                 .appendQueryParameter("size", expectedSizeBytes.coerceAtLeast(0L).toString())
-                .appendQueryParameter("p", priority.toString())
                 .build()
         }
     }
