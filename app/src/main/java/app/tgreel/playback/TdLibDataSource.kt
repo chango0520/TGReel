@@ -8,23 +8,21 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import app.tgreel.data.td.TdRepository
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.drinkless.tdlib.TdApi
 import java.io.IOException
 import java.io.RandomAccessFile
 import kotlin.math.min
 
 /**
- * Custom Media3 DataSource that reads directly from TDLib's local cache file
- * and synchronously fetches missing 512 KB chunks via TDLib.
- *
- * Compared to running a local HTTP ServerSocket proxy:
- *  - Zero loopback TCP sockets
- *  - Zero HTTP header framing / thread-pool starvation
- *  - Lower CPU and battery overhead during continuous scrolling
- *
- * Preserves TGFeed's core safety guarantee: never serve bytes outside
- * TDLib's verified downloaded window.
+ * Custom Media3 DataSource reading directly from TDLib's local cache file:
+ *  - Zero loopback TCP sockets / HTTP framing overhead.
+ *  - Caches verified contiguous download window in memory to avoid calling `td.getFile()`
+ *    on every sequential read() buffer fill.
+ *  - Uses UpdateFile Flow wakeup instead of busy Thread.sleep polling.
+ *  - Never serves unverified sparse holes.
  */
 @OptIn(UnstableApi::class)
 class TdLibDataSource(
@@ -44,12 +42,18 @@ class TdLibDataSource(
     private var currentPath: String? = null
     private var opened: Boolean = false
 
+    // Cached verified contiguous window to eliminate per-read IPC calls
+    private var cachedWinStart: Long = 0L
+    private var cachedWinEnd: Long = 0L
+    private var cachedCompleted: Boolean = false
+
     override fun open(dataSpec: DataSpec): Long {
         uri = dataSpec.uri
         fileId = dataSpec.uri.lastPathSegment?.toIntOrNull()
             ?: throw IOException("Invalid TDLib URI: ${dataSpec.uri}")
         val hintedSize = dataSpec.uri.getQueryParameter("size")?.toLongOrNull() ?: 0L
         readPosition = dataSpec.position
+        resetWindowCache()
 
         transferInitializing(dataSpec)
 
@@ -66,15 +70,19 @@ class TdLibDataSource(
             throw IOException("Seek position $readPosition exceeds file size $fileSize")
         }
 
-        // Kick off chunk fetch from readPosition if not yet available locally
-        if (!isRangeAvailable(file, readPosition, 1L)) {
+        updateWindowCache(file)
+        if (cachedAvailableFrom(readPosition) <= 0L) {
             val chunkLen = min(CHUNK_BYTES, fileSize - readPosition)
             file = runBlocking {
                 td.downloadFileChunkSync(fileId, PRIORITY_PLAY, readPosition, chunkLen)
             } ?: file
+            updateWindowCache(file)
         }
 
-        ensureHandle(file)
+        if (file.local?.path?.isNotBlank() == true) {
+            ensureHandle(file.local.path)
+        }
+
         bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
             min(dataSpec.length, fileSize - readPosition)
         } else {
@@ -94,43 +102,10 @@ class TdLibDataSource(
         }
 
         val toRead = min(length.toLong(), bytesRemaining)
-        var attempts = 0
-        var availableBytes: Long
+        var availableBytes = cachedAvailableFrom(readPosition)
 
-        while (true) {
-            if (Thread.currentThread().isInterrupted) {
-                throw IOException("Read interrupted")
-            }
-            var file = runBlocking { td.getFile(fileId) }
-                ?: throw IOException("TDLib file $fileId disappeared")
-
-            availableBytes = availableFrom(file, readPosition)
-            if (availableBytes > 0L) {
-                ensureHandle(file)
-                break
-            }
-
-            if (attempts++ >= MAX_WAIT_RETRIES) {
-                throw IOException("Timed out waiting for TDLib chunk at offset $readPosition (file $fileId)")
-            }
-
-            val reqLen = min(CHUNK_BYTES, fileSize - readPosition)
-            file = runBlocking {
-                td.downloadFileChunkSync(fileId, PRIORITY_PLAY, readPosition, reqLen)
-            } ?: file
-
-            availableBytes = availableFrom(file, readPosition)
-            if (availableBytes > 0L) {
-                ensureHandle(file)
-                break
-            }
-
-            try {
-                Thread.sleep(WAIT_BACKOFF_MS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw IOException("Interrupted waiting for TDLib data")
-            }
+        if (availableBytes <= 0L) {
+            availableBytes = awaitMoreBytes(readPosition)
         }
 
         val readLen = min(toRead, availableBytes).toInt()
@@ -150,10 +125,50 @@ class TdLibDataSource(
         return actual
     }
 
+    private fun awaitMoreBytes(targetPos: Long): Long {
+        var attempts = 0
+        while (true) {
+            if (Thread.currentThread().isInterrupted) {
+                throw IOException("Read interrupted")
+            }
+
+            val reqLen = min(CHUNK_BYTES, fileSize - targetPos)
+            td.requestDownloadAsync(fileId, PRIORITY_PLAY, targetPos, reqLen)
+
+            val updatedFile = runBlocking {
+                val updates = td.fileUpdates(fileId)
+                if (updates != null) {
+                    withTimeoutOrNull(WAIT_UPDATE_TIMEOUT_MS) {
+                        updates.first { f ->
+                            val avail = availableFrom(f, targetPos)
+                            avail > 0L
+                        }
+                    } ?: td.getFile(fileId)
+                } else {
+                    td.downloadFileChunkSync(fileId, PRIORITY_PLAY, targetPos, reqLen)
+                }
+            }
+
+            if (updatedFile != null) {
+                updateWindowCache(updatedFile)
+                val avail = cachedAvailableFrom(targetPos)
+                if (avail > 0L && updatedFile.local?.path?.isNotBlank() == true) {
+                    ensureHandle(updatedFile.local.path)
+                    return avail
+                }
+            }
+
+            if (++attempts >= MAX_WAIT_RETRIES) {
+                throw IOException("Timed out waiting for TDLib chunk at offset $targetPos (file $fileId)")
+            }
+        }
+    }
+
     override fun getUri(): Uri? = uri
 
     override fun close() {
         uri = null
+        resetWindowCache()
         closeHandle()
         if (opened) {
             opened = false
@@ -161,8 +176,49 @@ class TdLibDataSource(
         }
     }
 
-    private fun ensureHandle(file: TdApi.File) {
-        val path = file.local?.path.orEmpty()
+    private fun resetWindowCache() {
+        cachedWinStart = 0L
+        cachedWinEnd = 0L
+        cachedCompleted = false
+    }
+
+    private fun updateWindowCache(file: TdApi.File) {
+        val local = file.local ?: return
+        if (local.path.isBlank()) return
+        if (local.isDownloadingCompleted) {
+            cachedCompleted = true
+            cachedWinStart = 0L
+            cachedWinEnd = fileSize
+        } else {
+            cachedCompleted = false
+            cachedWinStart = local.downloadOffset
+            cachedWinEnd = local.downloadOffset + local.downloadedPrefixSize
+        }
+    }
+
+    private fun cachedAvailableFrom(start: Long): Long {
+        if (raf == null && !cachedCompleted) return 0L
+        if (cachedCompleted) return (fileSize - start).coerceAtLeast(0L)
+        if (start in cachedWinStart until cachedWinEnd) {
+            return (cachedWinEnd - start).coerceAtLeast(0L)
+        }
+        return 0L
+    }
+
+    private fun availableFrom(file: TdApi.File, start: Long): Long {
+        val local = file.local ?: return 0L
+        if (local.path.isBlank()) return 0L
+        if (local.isDownloadingCompleted) return (fileSize - start).coerceAtLeast(0L)
+        val winStart = local.downloadOffset
+        val winEnd = winStart + local.downloadedPrefixSize
+        if (start in winStart until winEnd) return (winEnd - start).coerceAtLeast(0L)
+        if (winStart == 0L && start < local.downloadedPrefixSize) {
+            return (local.downloadedPrefixSize - start).coerceAtLeast(0L)
+        }
+        return 0L
+    }
+
+    private fun ensureHandle(path: String) {
         if (path.isBlank()) {
             throw IOException("TDLib file $fileId has empty local path")
         }
@@ -179,38 +235,12 @@ class TdLibDataSource(
         currentPath = null
     }
 
-    private fun isRangeAvailable(file: TdApi.File, start: Long, minBytes: Long): Boolean {
-        return availableFrom(file, start) >= minBytes
-    }
-
-    /**
-     * Returns contiguous verified readable bytes starting at [start].
-     * Never exposes unverified sparse holes.
-     */
-    private fun availableFrom(file: TdApi.File, start: Long): Long {
-        val local = file.local ?: return 0L
-        if (local.path.isBlank()) return 0L
-        if (local.isDownloadingCompleted) {
-            return (fileSize - start).coerceAtLeast(0L)
-        }
-        val winStart = local.downloadOffset
-        val winEnd = winStart + local.downloadedPrefixSize
-        if (start in winStart until winEnd) {
-            return (winEnd - start).coerceAtLeast(0L)
-        }
-        // Fallback for prefix-from-0 window
-        if (winStart == 0L && start < local.downloadedPrefixSize) {
-            return (local.downloadedPrefixSize - start).coerceAtLeast(0L)
-        }
-        return 0L
-    }
-
     companion object {
         const val SCHEME = "tdlib"
         private const val PRIORITY_PLAY = 32
         private const val CHUNK_BYTES = 512L * 1024L
-        private const val MAX_WAIT_RETRIES = 24
-        private const val WAIT_BACKOFF_MS = 180L
+        private const val WAIT_UPDATE_TIMEOUT_MS = 2_000L
+        private const val MAX_WAIT_RETRIES = 12
 
         fun buildUri(fileId: Int, expectedSizeBytes: Long): Uri {
             return Uri.Builder()

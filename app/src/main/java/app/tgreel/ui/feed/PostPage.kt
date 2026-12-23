@@ -61,7 +61,6 @@ import app.tgreel.ui.theme.ReelColors
 /**
  * Single full-screen post page.
  * Handles both single media and TG albums (mediaAlbumId) via an inner HorizontalPager.
- * Ultra-minimal chrome: bottom-left title/caption + right-side 5-icon rail.
  */
 @kotlin.OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -81,6 +80,7 @@ fun PostPage(
     onToggleMute: () -> Unit,
     onToggleLandscape: () -> Unit,
     onOpenOriginal: () -> Unit,
+    onFirstFrameRendered: () -> Unit = {},
     onZoomChanged: (Boolean) -> Unit
 ) {
     val albumPagerState = rememberPagerState(pageCount = { post.items.size })
@@ -108,6 +108,7 @@ fun PostPage(
                 loadInitialPosition = loadInitialPosition,
                 onSavePosition = onSavePosition,
                 onDoubleTapLike = onForceLike,
+                onFirstFrameRendered = onFirstFrameRendered,
                 onZoomChanged = { innerZoomed = it }
             )
         } else {
@@ -126,11 +127,11 @@ fun PostPage(
                     loadInitialPosition = loadInitialPosition,
                     onSavePosition = onSavePosition,
                     onDoubleTapLike = onForceLike,
+                    onFirstFrameRendered = onFirstFrameRendered,
                     onZoomChanged = { innerZoomed = it }
                 )
             }
 
-            // Minimal album index pill (e.g. 2/6)
             Text(
                 text = "${albumPagerState.currentPage + 1}/${post.items.size}",
                 color = Color.White,
@@ -143,7 +144,6 @@ fun PostPage(
             )
         }
 
-        // Subtle bottom scrim only for text readability (no blur!)
         if (!isLandscape) {
             Box(
                 modifier = Modifier
@@ -158,7 +158,6 @@ fun PostPage(
             )
         }
 
-        // Bottom-left group title + caption
         if (!isLandscape) {
             Column(
                 modifier = Modifier
@@ -192,7 +191,6 @@ fun PostPage(
             }
         }
 
-        // Minimal right-side action rail (5 icons only)
         if (!isLandscape) {
             Column(
                 modifier = Modifier
@@ -210,7 +208,7 @@ fun PostPage(
                 )
                 RailButton(
                     icon = if (post.isSaved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                    label = "收藏",
+                    label = if (post.canBeSaved) "收藏" else "存链",
                     tint = if (post.isSaved) ReelColors.SaveGold else Color.White,
                     onClick = onToggleSave
                 )
@@ -234,7 +232,6 @@ fun PostPage(
                 )
             }
         } else {
-            // In landscape mode, show only a discreet exit-landscape button
             IconButton(
                 onClick = onToggleLandscape,
                 modifier = Modifier
@@ -293,6 +290,7 @@ private fun MediaSlideContent(
     loadInitialPosition: suspend (app.tgreel.data.model.MediaItem) -> Long,
     onSavePosition: (app.tgreel.data.model.MediaItem, Long) -> Unit,
     onDoubleTapLike: () -> Unit,
+    onFirstFrameRendered: () -> Unit,
     onZoomChanged: (Boolean) -> Unit
 ) {
     if (item.isVideoLike) {
@@ -307,9 +305,11 @@ private fun MediaSlideContent(
             isActive = isActive,
             isMuted = isMuted,
             playerPool = playerPool,
+            td = td,
             initialPositionMs = initialPos,
             onSavePosition = { pos -> onSavePosition(item, pos) },
-            onDoubleTapLike = onDoubleTapLike
+            onDoubleTapLike = onDoubleTapLike,
+            onFirstFrameRendered = onFirstFrameRendered
         )
     } else {
         PhotoSlide(

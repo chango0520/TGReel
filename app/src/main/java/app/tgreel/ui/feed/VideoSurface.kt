@@ -54,19 +54,18 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.tgreel.data.model.MediaItem
 import app.tgreel.data.model.MediaKind
+import app.tgreel.data.td.TdRepository
 import app.tgreel.playback.PlayerPool
 import app.tgreel.playback.TdLibDataSource
 import app.tgreel.ui.theme.ReelColors
+import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
- * Low-power video player view:
- *  - Uses PlayerView's default SurfaceView (hardware overlay composition — no TextureView GPU copy).
- *  - Pure black backdrop (no real-time blur).
- *  - Instant minithumbnail cover hidden on first rendered frame.
- *  - Gestures: single tap = pause/play, double tap = quiet like (haptic tick),
- *    long press left/right edge (25%) = 2.0x speed.
+ * Low-power video player view with 3-stage instant visual loading:
+ *   minithumbnail (0ms) -> crisp thumbFileId (~20KB) -> SurfaceView first decoded frame.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -75,9 +74,11 @@ fun VideoSurface(
     isActive: Boolean,
     isMuted: Boolean,
     playerPool: PlayerPool,
+    td: TdRepository,
     initialPositionMs: Long,
     onSavePosition: (Long) -> Unit,
     onDoubleTapLike: () -> Unit,
+    onFirstFrameRendered: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -86,12 +87,21 @@ fun VideoSurface(
 
     var player by remember(poolKey) { mutableStateOf<ExoPlayer?>(null) }
     var firstFrameRendered by remember(poolKey) { mutableStateOf(false) }
+    var thumbPath by remember(poolKey, item.thumbFileId) { mutableStateOf<String?>(null) }
     var isPaused by remember(poolKey) { mutableStateOf(false) }
     var isFastForward by remember(poolKey) { mutableStateOf(false) }
 
     val miniCover = remember(item.messageKey, item.miniThumbBytes) {
         item.miniThumbBytes?.let { bytes ->
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+        }
+    }
+
+    // Fetch crisp medium thumbnail immediately (~20-30KB) to replace the tiny mosaic quickly
+    LaunchedEffect(item.thumbFileId) {
+        val tid = item.thumbFileId ?: return@LaunchedEffect
+        if (tid > 0 && thumbPath == null) {
+            thumbPath = td.awaitThumbnailFile(tid)
         }
     }
 
@@ -104,7 +114,10 @@ fun VideoSurface(
             val uri = TdLibDataSource.buildUri(item.fileId, item.fileSizeBytes)
             val listener = object : Player.Listener {
                 override fun onRenderedFirstFrame() {
-                    firstFrameRendered = true
+                    if (!firstFrameRendered) {
+                        firstFrameRendered = true
+                        onFirstFrameRendered()
+                    }
                 }
             }
             exo.addListener(listener)
@@ -119,6 +132,9 @@ fun VideoSurface(
                     exo.seekTo(initialPositionMs)
                 }
                 exo.prepare()
+            } else {
+                firstFrameRendered = true
+                onFirstFrameRendered()
             }
             exo.playWhenReady = true
             isPaused = false
@@ -201,14 +217,24 @@ fun VideoSurface(
             )
         }
 
-        // Instant minithumbnail cover until first decoded frame arrives
-        if (!firstFrameRendered && miniCover != null) {
-            Image(
-                bitmap = miniCover,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
+        // Progressive cover before first decoded frame: minithumbnail -> crisp thumbFileId
+        if (!firstFrameRendered) {
+            if (miniCover != null) {
+                Image(
+                    bitmap = miniCover,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            if (!thumbPath.isNullOrBlank()) {
+                AsyncImage(
+                    model = File(thumbPath!!),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
         // Paused glyph
@@ -273,7 +299,7 @@ private fun HairlineSeekBar(
                 durationMs = dur
                 progress = if (dur > 0L) (player.currentPosition.toFloat() / dur).coerceIn(0f, 1f) else 0f
             }
-            delay(250) // 4 Hz — imperceptibly smooth for hairline bar, minimal CPU
+            delay(250)
         }
     }
 

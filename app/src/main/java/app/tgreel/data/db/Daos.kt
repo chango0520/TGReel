@@ -13,6 +13,9 @@ interface FeedDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun markSeen(items: List<SeenMediaEntity>)
 
+    @Query("SELECT contentKey FROM seen_media")
+    suspend fun getAllSeenKeys(): List<String>
+
     @Query("SELECT contentKey FROM seen_media WHERE contentKey IN (:keys)")
     suspend fun getSeenKeys(keys: List<String>): List<String>
 
@@ -29,9 +32,6 @@ interface FeedDao {
     @Query("SELECT contentKey FROM disliked_media")
     suspend fun getAllDislikedKeys(): List<String>
 
-    @Query("SELECT contentKey FROM disliked_media WHERE contentKey IN (:keys)")
-    suspend fun getDislikedKeys(keys: List<String>): List<String>
-
     // Liked
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addLiked(item: LikedMediaEntity)
@@ -42,7 +42,7 @@ interface FeedDao {
     @Query("SELECT contentKey FROM liked_media")
     fun observeLikedKeys(): Flow<List<String>>
 
-    // Saved Messages index
+    // Saved Messages index & link bookmarks
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSaved(item: SavedItemEntity)
 
@@ -74,4 +74,20 @@ interface FeedDao {
 
     @Query("SELECT * FROM chat_cursors WHERE chatId = :chatId LIMIT 1")
     suspend fun getCursor(chatId: Long): ChatCursorEntity?
+
+    @Query("DELETE FROM chat_cursors WHERE chatId = :chatId")
+    suspend fun deleteCursor(chatId: Long)
+
+    // Local taste weights
+    @Query("SELECT * FROM taste_weights")
+    suspend fun getAllTasteWeights(): List<TasteWeightEntity>
+
+    @Query("SELECT * FROM taste_weights WHERE featureKey IN (:keys)")
+    suspend fun getTasteWeights(keys: List<String>): List<TasteWeightEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTasteWeights(weights: List<TasteWeightEntity>)
+
+    @Query("DELETE FROM taste_weights")
+    suspend fun clearTasteWeights()
 }

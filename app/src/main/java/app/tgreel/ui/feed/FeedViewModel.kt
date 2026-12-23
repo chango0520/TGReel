@@ -10,9 +10,12 @@ import app.tgreel.data.db.SavedItemEntity
 import app.tgreel.data.model.AppSettings
 import app.tgreel.data.model.AuthUiState
 import app.tgreel.data.model.ChatFolderItem
+import app.tgreel.data.model.ChatSourceItem
 import app.tgreel.data.model.FeedPost
+import app.tgreel.data.model.MediaFilter
 import app.tgreel.data.model.MediaItem
 import app.tgreel.data.model.ProxyConfig
+import app.tgreel.data.repo.SaveResult
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -43,6 +46,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
     val proxyHint: StateFlow<String?> = td.proxyHint
     val folders: StateFlow<List<ChatFolderItem>> = td.folders
     val connectionLabel: StateFlow<String> = td.connectionLabel
+
     val savedItems: StateFlow<List<SavedItemEntity>> = repo.savedItems
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -58,6 +62,20 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isMuted = MutableStateFlow(false)
     val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+
+    private val _availableChats = MutableStateFlow<List<ChatSourceItem>>(emptyList())
+    val availableChats: StateFlow<List<ChatSourceItem>> = _availableChats.asStateFlow()
+
+    private val _chatsLoading = MutableStateFlow(false)
+    val chatsLoading: StateFlow<Boolean> = _chatsLoading.asStateFlow()
+
+    private val _savedPosts = MutableStateFlow<List<FeedPost>>(emptyList())
+    val savedPosts: StateFlow<List<FeedPost>> = _savedPosts.asStateFlow()
+
+    private val _savedLoading = MutableStateFlow(false)
+    val savedLoading: StateFlow<Boolean> = _savedLoading.asStateFlow()
+
+    private var savedCursor = 0L
 
     private val _events = MutableSharedFlow<FeedEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
@@ -93,8 +111,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             td.authState.collect { state ->
                 if (state is AuthUiState.Ready && _rawPosts.value.isEmpty()) {
-                    refresh()
-                    // Gentle automatic storage governance on startup
+                    // Use persisted cursors on startup so reopening continues into fresh unseen content
+                    loadInitialFeed()
                     launch { td.optimizeStorage(settings.value.cacheLimitMb, forceClear = false) }
                 }
             }
@@ -148,15 +166,37 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         refresh()
     }
 
+    private fun loadInitialFeed() {
+        if (_loading.value) return
+        viewModelScope.launch {
+            _loading.value = true
+            runCatching {
+                val batch = repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = false)
+                val finalBatch = batch.ifEmpty {
+                    repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = true)
+                }
+                _rawPosts.value = finalBatch
+                currentIndex = 0
+                // Warm photo thumbnails immediately; video preload waits until first frame renders
+                if (finalBatch.firstOrNull()?.leadItem?.isVideoLike == false) {
+                    preloadScheduler.schedule(finalBatch, 0, settings.value.cellularAutoPlayMaxMb)
+                }
+            }.onFailure {
+                _events.tryEmit(FeedEvent.Toast("拉取失败：${it.message ?: "请检查网络/Clash"}"))
+            }
+            _loading.value = false
+        }
+    }
+
     fun refresh() {
         if (_loading.value) return
         viewModelScope.launch {
             _loading.value = true
             runCatching {
-                val batch = repo.loadNextBatch(_activeFolderId.value, resetCursors = true)
+                val batch = repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = true)
                 _rawPosts.value = batch
                 currentIndex = 0
-                if (batch.isNotEmpty()) {
+                if (batch.firstOrNull()?.leadItem?.isVideoLike == false) {
                     preloadScheduler.schedule(batch, 0, settings.value.cellularAutoPlayMaxMb)
                 }
             }.onFailure {
@@ -166,18 +206,31 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Called by VideoSurface once active video decodes its first frame — avoids fighting weak networks. */
+    fun onActiveFirstFrame(postKey: String) {
+        val list = _rawPosts.value
+        val idx = list.indexOfFirst { it.postKey == postKey }
+        if (idx >= 0) {
+            preloadScheduler.schedule(list, idx, settings.value.cellularAutoPlayMaxMb)
+        }
+    }
+
     fun loadMoreIfNeeded(index: Int) {
         currentIndex = index
         val list = _rawPosts.value
-        if (list.isNotEmpty()) {
-            preloadScheduler.schedule(list, index, settings.value.cellularAutoPlayMaxMb)
-            viewModelScope.launch { repo.markSeen(list[index]) }
+        if (list.isNotEmpty() && index in list.indices) {
+            val post = list[index]
+            viewModelScope.launch { repo.markSeen(post) }
+            // Photos don't fight video streaming, so preload right away
+            if (!post.leadItem.isVideoLike) {
+                preloadScheduler.schedule(list, index, settings.value.cellularAutoPlayMaxMb)
+            }
         }
-        if (!_loading.value && index >= list.size - 4) {
+        if (!_loading.value && index >= list.size - 5) {
             viewModelScope.launch {
                 _loading.value = true
                 runCatching {
-                    val more = repo.loadNextBatch(_activeFolderId.value, resetCursors = false)
+                    val more = repo.loadNextBatch(_activeFolderId.value, settings.value, resetCursors = false)
                     val existingKeys = _rawPosts.value.map { it.postKey }.toSet()
                     val fresh = more.filter { it.postKey !in existingKeys }
                     if (fresh.isNotEmpty()) {
@@ -186,6 +239,86 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _loading.value = false
             }
+        }
+    }
+
+    // ---- Saved Messages (existing TG media + link bookmarks) ----
+    fun refreshSavedMessages() {
+        if (_savedLoading.value) return
+        viewModelScope.launch {
+            _savedLoading.value = true
+            savedCursor = 0L
+            runCatching {
+                val (posts, next) = repo.loadSavedMessagesPosts(0L)
+                _savedPosts.value = posts
+                savedCursor = next
+            }.onFailure {
+                _events.tryEmit(FeedEvent.Toast("读取 Telegram 收藏夹失败：${it.message}"))
+            }
+            _savedLoading.value = false
+        }
+    }
+
+    fun loadMoreSavedMessages() {
+        if (_savedLoading.value || savedCursor == 0L) return
+        viewModelScope.launch {
+            _savedLoading.value = true
+            runCatching {
+                val (more, next) = repo.loadSavedMessagesPosts(savedCursor)
+                val existing = _savedPosts.value.map { it.postKey }.toSet()
+                _savedPosts.update { it + more.filter { p -> p.postKey !in existing } }
+                savedCursor = next
+            }
+            _savedLoading.value = false
+        }
+    }
+
+    // ---- Channel Whitelist & Filters ----
+    fun loadAvailableChats() {
+        if (_chatsLoading.value) return
+        viewModelScope.launch {
+            _chatsLoading.value = true
+            runCatching {
+                _availableChats.value = repo.getAllChatSources()
+            }
+            _chatsLoading.value = false
+        }
+    }
+
+    fun updateSelectedChats(ids: Set<Long>) {
+        viewModelScope.launch {
+            prefs.setSelectedChatIds(ids)
+            _events.tryEmit(FeedEvent.Toast("频道来源已更新，正在刷新"))
+            refresh()
+        }
+    }
+
+    fun setMediaFilter(filter: MediaFilter) {
+        viewModelScope.launch {
+            prefs.setMediaFilter(filter)
+            refresh()
+        }
+    }
+
+    fun setMaxDurationSec(seconds: Int) {
+        viewModelScope.launch {
+            prefs.setMaxDurationSec(seconds)
+            refresh()
+        }
+    }
+
+    fun setMutedKeywords(keywords: String) {
+        viewModelScope.launch {
+            prefs.setMutedKeywords(keywords)
+            _events.tryEmit(FeedEvent.Toast("屏蔽词已保存"))
+            refresh()
+        }
+    }
+
+    fun resetTasteWeights() {
+        viewModelScope.launch {
+            repo.resetTasteWeights()
+            _events.tryEmit(FeedEvent.Toast("已重置本地口味权重"))
         }
     }
 
@@ -207,10 +340,14 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         val target = !post.isSaved
         viewModelScope.launch {
             repo.toggleSaveToSavedMessages(post, target)
-                .onSuccess { saved ->
-                    _events.tryEmit(
-                        FeedEvent.Toast(if (saved) "已收藏到 Telegram 我的收藏夹" else "已从收藏夹移除")
-                    )
+                .onSuccess { res ->
+                    val msg = when (res) {
+                        SaveResult.Removed -> "已从收藏夹移除"
+                        SaveResult.ForwardedToSaved -> "已收藏到 Telegram「我的收藏夹」"
+                        SaveResult.SavedAsLinkInTelegram -> "该群禁止转发，已存链接到「我的收藏夹」"
+                        SaveResult.SavedLocallyOnly -> "该群受限无法生成链接，已仅存本地书签"
+                    }
+                    _events.tryEmit(FeedEvent.Toast(msg))
                 }
                 .onFailure {
                     _events.tryEmit(FeedEvent.Toast(it.message ?: "收藏失败"))
@@ -240,18 +377,22 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
         _isMuted.value = !_isMuted.value
     }
 
+    fun openUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            app.startActivity(intent)
+        }.onFailure {
+            _events.tryEmit(FeedEvent.Toast("未找到可打开链接的应用"))
+        }
+    }
+
     fun openOriginalMessage(chatId: Long, messageId: Long, isAlbum: Boolean) {
         viewModelScope.launch {
             val link = td.getMessageLink(chatId, messageId, isAlbum)
             if (link != null) {
-                runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    app.startActivity(intent)
-                }.onFailure {
-                    _events.tryEmit(FeedEvent.Toast("未找到可打开的 Telegram 客户端"))
-                }
+                openUrl(link)
             } else {
                 _events.tryEmit(FeedEvent.Toast("该消息暂无法生成直达链接"))
             }
@@ -315,6 +456,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application) {
             playerPool.releaseAll()
             td.logout()
             _rawPosts.value = emptyList()
+            _savedPosts.value = emptyList()
+            _availableChats.value = emptyList()
         }
     }
 

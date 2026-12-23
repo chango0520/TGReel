@@ -12,9 +12,10 @@ import androidx.room.RoomDatabase
         LikedMediaEntity::class,
         SavedItemEntity::class,
         PlaybackPositionEntity::class,
-        ChatCursorEntity::class
+        ChatCursorEntity::class,
+        TasteWeightEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

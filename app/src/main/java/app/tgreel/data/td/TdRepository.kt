@@ -417,27 +417,68 @@ class TdRepository(private val context: Context) {
 
     // ---- Chats & Media Fetching ----
 
-    suspend fun getChatsForFolder(folderId: Int, limit: Int = 30): List<Long> {
+    private suspend fun ensureChatsLoaded(chatList: TdApi.ChatList, targetCount: Int = 100) {
+        repeat(4) {
+            try {
+                send(TdApi.LoadChats(chatList, targetCount), FAMILY_CHATS)
+            } catch (e: TdException) {
+                // 404 means the entire chat list is already loaded
+                if (e.code == 404) return
+                return
+            } catch (_: Exception) {
+                return
+            }
+        }
+    }
+
+    suspend fun getAllChatSources(limit: Int = 150): List<app.tgreel.data.model.ChatSourceItem> {
+        ensureChatsLoaded(TdApi.ChatListMain(), limit)
+        return try {
+            val chats = send(TdApi.GetChats(TdApi.ChatListMain(), limit), FAMILY_CHATS)
+            val result = ArrayList<app.tgreel.data.model.ChatSourceItem>()
+            for (chatId in chats.chatIds) {
+                val chat = runCatching { send(TdApi.GetChat(chatId)) }.getOrNull() ?: continue
+                val title = chat.title.orEmpty()
+                if (title.isBlank()) continue
+                chatTitles[chatId] = title
+                when (val t = chat.type) {
+                    is TdApi.ChatTypeSupergroup -> result.add(
+                        app.tgreel.data.model.ChatSourceItem(
+                            chatId = chatId,
+                            title = title,
+                            isChannel = t.isChannel
+                        )
+                    )
+                    is TdApi.ChatTypeBasicGroup -> result.add(
+                        app.tgreel.data.model.ChatSourceItem(
+                            chatId = chatId,
+                            title = title,
+                            isChannel = false
+                        )
+                    )
+                    else -> Unit
+                }
+            }
+            result
+        } catch (e: Exception) {
+            Log.w(TAG, "getAllChatSources failed: ${e.message}")
+            emptyList()
+        }
+    }
+
+    suspend fun getChatsForFolder(folderId: Int, limit: Int = 120): List<Long> {
         val chatList = if (folderId == 0) {
             TdApi.ChatListMain()
         } else {
             TdApi.ChatListFolder(folderId)
         }
+        ensureChatsLoaded(chatList, limit)
         return runCatching {
             val chats = send(TdApi.GetChats(chatList, limit), FAMILY_CHATS)
             chats.chatIds.filter { chatId ->
-                val title = chatTitles[chatId]
-                if (title == null) {
-                    runCatching {
-                        val chat = send(TdApi.GetChat(chatId))
-                        chatTitles[chatId] = chat.title.orEmpty()
-                        // Skip Saved Messages / secret chats / empty direct chats? Keep groups & channels & chats with titles
-                        chat.type is TdApi.ChatTypeSupergroup || chat.type is TdApi.ChatTypeBasicGroup
-                    }.getOrDefault(false)
-                } else {
-                    val chat = runCatching { send(TdApi.GetChat(chatId)) }.getOrNull()
-                    chat == null || chat.type is TdApi.ChatTypeSupergroup || chat.type is TdApi.ChatTypeBasicGroup
-                }
+                val chat = runCatching { send(TdApi.GetChat(chatId)) }.getOrNull() ?: return@filter false
+                chatTitles[chatId] = chat.title.orEmpty()
+                chat.type is TdApi.ChatTypeSupergroup || chat.type is TdApi.ChatTypeBasicGroup
             }
         }.getOrElse {
             Log.w(TAG, "getChatsForFolder($folderId) failed: ${it.message}")
@@ -448,7 +489,7 @@ class TdRepository(private val context: Context) {
     suspend fun fetchMediaFromChat(
         chatId: Long,
         fromMessageId: Long = 0L,
-        limit: Int = 25
+        limit: Int = 30
     ): Pair<List<MediaItem>, Long> {
         val found = runCatching {
             send(
@@ -464,12 +505,24 @@ class TdRepository(private val context: Context) {
                 ),
                 FAMILY_HISTORY
             )
+        }.onFailure {
+            Log.w(TAG, "fetchMediaFromChat($chatId, from=$fromMessageId) failed: ${it.message}")
         }.getOrNull()
 
         val messages = found?.messages ?: return emptyList<MediaItem>() to fromMessageId
         val nextCursor = found.nextFromMessageId
         val mapped = messages.mapNotNull { TdMessageMapper.mapMessage(it) }
         return mapped to nextCursor
+    }
+
+    /** Loads existing videos and photos directly from Telegram "Saved Messages". */
+    suspend fun fetchSavedMessagesMedia(
+        fromMessageId: Long = 0L,
+        limit: Int = 60
+    ): Pair<List<MediaItem>, Long> {
+        if (myUserId == 0L) loadMyUser()
+        if (myUserId == 0L) return emptyList<MediaItem>() to 0L
+        return fetchMediaFromChat(myUserId, fromMessageId, limit)
     }
 
     // ---- File Streaming & Prefix Preload ----
@@ -502,13 +555,28 @@ class TdRepository(private val context: Context) {
         if (current?.local?.isDownloadingCompleted == true && current.local.path.isNotBlank()) {
             return current
         }
-        requestDownloadAsync(fileId, priority = 20, offset = 0L, limit = 0L)
+        requestDownloadAsync(fileId, priority = 24, offset = 0L, limit = 0L)
         val updates = fileUpdates(fileId) ?: return current
         return runCatching {
             withTimeout(timeoutMs) {
                 updates.first { it.local.isDownloadingCompleted && it.local.path.isNotBlank() }
             }
         }.getOrNull() ?: getFile(fileId)
+    }
+
+    suspend fun awaitThumbnailFile(fileId: Int, timeoutMs: Long = 8_000L): String? {
+        val current = getFile(fileId)
+        if (current?.local?.isDownloadingCompleted == true && current.local.path.isNotBlank()) {
+            return current.local.path
+        }
+        requestDownloadAsync(fileId, priority = 28, offset = 0L, limit = 0L)
+        val updates = fileUpdates(fileId) ?: return current?.local?.path?.takeIf { it.isNotBlank() }
+        val file = runCatching {
+            withTimeout(timeoutMs) {
+                updates.first { it.local.isDownloadingCompleted && it.local.path.isNotBlank() }
+            }
+        }.getOrNull() ?: getFile(fileId)
+        return file?.local?.path?.takeIf { it.isNotBlank() }
     }
 
     // ---- Saved Messages (Favorites) ----
@@ -528,6 +596,21 @@ class TdRepository(private val context: Context) {
             )
         )
         result.messages.firstOrNull()?.id ?: 0L
+    }
+
+    /** Fallback for protected chats: save a neat link message into Saved Messages. */
+    suspend fun sendLinkToSavedMessages(title: String, caption: String, link: String): Result<Long> = runCatching {
+        if (myUserId == 0L) loadMyUser()
+        require(myUserId != 0L) { "无法获取当前账号 ID" }
+        val snippet = caption.trim().take(80).let { if (it.isNotBlank()) "\n$it" else "" }
+        val text = "[$title]$snippet\n$link"
+        val content = TdApi.InputMessageText(
+            TdApi.FormattedText(text, emptyArray()),
+            TdApi.LinkPreviewOptions(false, link, false, false, false),
+            true
+        )
+        val msg = send(TdApi.SendMessage(myUserId, null, null, null, null, content))
+        msg.id
     }
 
     suspend fun deleteFromSavedMessages(savedMessageId: Long): Result<Unit> = runCatching {

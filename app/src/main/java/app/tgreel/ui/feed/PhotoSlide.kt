@@ -30,8 +30,8 @@ import coil.compose.AsyncImage
 import java.io.File
 
 /**
- * Progressive TDLib photo viewer with pinch-to-zoom.
- * Notifies [onZoomChanged] so outer vertical/horizontal pagers lock while zoomed.
+ * 3-stage progressive TDLib photo viewer:
+ *   minithumbnail (0ms) -> crisp thumbFileId (~20KB) -> full original photo.
  */
 @Composable
 fun PhotoSlide(
@@ -42,6 +42,7 @@ fun PhotoSlide(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
+    var thumbPath by remember(item.fileId, item.thumbFileId) { mutableStateOf<String?>(null) }
     var fullPath by remember(item.fileId) { mutableStateOf(item.localPath?.takeIf { item.isDownloaded }) }
     var scale by remember(item.fileId) { mutableFloatStateOf(1f) }
     var offset by remember(item.fileId) { mutableStateOf(Offset.Zero) }
@@ -49,6 +50,14 @@ fun PhotoSlide(
     val miniCover = remember(item.messageKey, item.miniThumbBytes) {
         item.miniThumbBytes?.let { bytes ->
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+        }
+    }
+
+    // Load crisp medium thumbnail immediately before full original finishes
+    LaunchedEffect(item.thumbFileId, fullPath) {
+        val tid = item.thumbFileId ?: return@LaunchedEffect
+        if (fullPath == null && thumbPath == null && tid > 0) {
+            thumbPath = td.awaitThumbnailFile(tid)
         }
     }
 
@@ -104,20 +113,31 @@ fun PhotoSlide(
                 translationY = offset.y
             }
 
-        if (fullPath != null) {
-            AsyncImage(
-                model = File(fullPath!!),
-                contentDescription = item.caption.ifBlank { null },
-                contentScale = ContentScale.Fit,
-                modifier = imageModifier
-            )
-        } else if (miniCover != null) {
-            Image(
-                bitmap = miniCover,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = imageModifier
-            )
+        when {
+            fullPath != null -> {
+                AsyncImage(
+                    model = File(fullPath!!),
+                    contentDescription = item.caption.ifBlank { null },
+                    contentScale = ContentScale.Fit,
+                    modifier = imageModifier
+                )
+            }
+            thumbPath != null -> {
+                AsyncImage(
+                    model = File(thumbPath!!),
+                    contentDescription = item.caption.ifBlank { null },
+                    contentScale = ContentScale.Fit,
+                    modifier = imageModifier
+                )
+            }
+            miniCover != null -> {
+                Image(
+                    bitmap = miniCover,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = imageModifier
+                )
+            }
         }
     }
 }

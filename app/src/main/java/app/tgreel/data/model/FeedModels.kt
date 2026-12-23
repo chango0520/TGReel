@@ -8,6 +8,12 @@ enum class MediaKind {
     PHOTO
 }
 
+enum class MediaFilter(val label: String) {
+    ALL("全部"),
+    VIDEO("仅视频"),
+    PHOTO("仅图片")
+}
+
 @Immutable
 data class MediaItem(
     val chatId: Long,
@@ -91,6 +97,13 @@ data class ChatFolderItem(
     val title: String
 )
 
+@Immutable
+data class ChatSourceItem(
+    val chatId: Long,
+    val title: String,
+    val isChannel: Boolean
+)
+
 enum class ProxyMode {
     NONE,   // Default: rely on system VPN / Clash TUN mode
     SOCKS5,
@@ -113,8 +126,21 @@ data class AppSettings(
     val proxy: ProxyConfig = ProxyConfig(),
     val defaultMuted: Boolean = false,
     val cellularAutoPlayMaxMb: Int = 30,
-    val cacheLimitMb: Int = 1024
-)
+    val cacheLimitMb: Int = 1024,
+    /** Empty = include all joined groups & channels. Non-empty = whitelist only. */
+    val selectedChatIds: Set<Long> = emptySet(),
+    val mediaFilter: MediaFilter = MediaFilter.ALL,
+    /** 0 = unlimited; otherwise max video duration in seconds. */
+    val maxDurationSec: Int = 0,
+    /** Comma-separated ad/noise keywords to skip locally. */
+    val mutedKeywords: String = ""
+) {
+    val mutedKeywordList: List<String>
+        get() = mutedKeywords
+            .split(',', '，', '\n')
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+}
 
 sealed interface AuthUiState {
     data object Loading : AuthUiState

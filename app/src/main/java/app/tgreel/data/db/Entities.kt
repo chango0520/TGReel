@@ -28,8 +28,8 @@ data class LikedMediaEntity(
 )
 
 /**
- * Local index of items forwarded to Telegram "Saved Messages".
- * Lets the Saved tab render instantly without waiting on network.
+ * Local index of items forwarded to Telegram "Saved Messages"
+ * (or link-bookmarked when the source chat forbids forwarding).
  */
 @Entity(
     tableName = "saved_items",
@@ -43,11 +43,12 @@ data class SavedItemEntity(
     val savedMessageId: Long, // message ID inside Saved Messages (me chat)
     val chatTitle: String,
     val caption: String,
-    val kind: String,
+    val kind: String, // VIDEO / ANIMATION / PHOTO / LINK
     val durationSec: Int,
     val width: Int,
     val height: Int,
     val thumbLocalPath: String?,
+    val savedLink: String?,
     val savedAtMs: Long
 )
 
@@ -65,4 +66,12 @@ data class ChatCursorEntity(
     @PrimaryKey val chatId: Long,
     val oldestMessageId: Long,
     val lastFetchedAtMs: Long
+)
+
+/** Offline local taste weights for hashtags, duration buckets, and aspect ratio. */
+@Entity(tableName = "taste_weights")
+data class TasteWeightEntity(
+    @PrimaryKey val featureKey: String,
+    val score: Float,
+    val updatedAtMs: Long
 )

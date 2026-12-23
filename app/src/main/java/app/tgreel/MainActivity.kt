@@ -131,7 +131,11 @@ class MainActivity : ComponentActivity() {
                                     vm = vm,
                                     isFeedVisible = true,
                                     isLandscape = isLandscape,
-                                    onToggleLandscape = { isLandscape = !isLandscape }
+                                    onToggleLandscape = { isLandscape = !isLandscape },
+                                    onOpenSettings = {
+                                        vm.playerPool.pauseAll()
+                                        currentTab = AppTab.SETTINGS
+                                    }
                                 )
                                 AppTab.SAVED -> SavedScreen(vm = vm)
                                 AppTab.SETTINGS -> SettingsScreen(vm = vm)
